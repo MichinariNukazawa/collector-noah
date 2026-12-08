@@ -15,7 +15,7 @@ const DEFAULT_SITES = Object.fromEntries(Object.keys(SITES).map((id) => [id, tru
 const DEFAULTS = {
   endpoint: "http://127.0.0.1:8765",
   token: "",
-  enabled: false,
+  enabled: true,
   inventory: false,
   sampling: false,
   sites: { ...DEFAULT_SITES },
@@ -170,8 +170,75 @@ function ensureCollector(event) {
   return event;
 }
 
+const SEARCH_TERM_MAX_LEN = 200;
+
+function normalizeSearchTerm(value) {
+  if (typeof value !== "string") return null;
+  const normalized = value.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  return normalized.slice(0, SEARCH_TERM_MAX_LEN);
+}
+
+function searchConfigForUrl(urlObj, source) {
+  const search = SITES[source]?.search;
+  if (!search || typeof search !== "object") return null;
+  if (sourceForHost(urlObj.hostname) !== source) return null;
+  const patterns = Array.isArray(search.resultPathPatterns) ? search.resultPathPatterns : [];
+  const queryParam = typeof search.queryParam === "string" ? search.queryParam : "";
+  if (!patterns.length || !queryParam) return null;
+  if (!patterns.some((pattern) => typeof pattern === "string" && pattern && safeRegexTest(pattern, urlObj.pathname))) {
+    return null;
+  }
+  return { queryParam };
+}
+
+function extractSearchTermFromUrl(rawUrl, source) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const match = searchConfigForUrl(url, source);
+  if (!match) return null;
+  const raw = url.searchParams.get(match.queryParam);
+  if (raw === null) return null;
+  return normalizeSearchTerm(raw);
+}
+
+// §10.2 URL 赤化: 資格情報・フラグメント・検索語以外のクエリを常に除去する。
+// allowSearchParam=true かつ検索ホストの検索結果ページに限り、定義済みの検索語パラメータのみ残す。
+function redactEventUrl(rawUrl, source, { allowSearchParam = false } = {}) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  url.username = "";
+  url.password = "";
+  url.hash = "";
+  if (allowSearchParam) {
+    const match = searchConfigForUrl(url, source);
+    if (match) {
+      const term = normalizeSearchTerm(url.searchParams.get(match.queryParam));
+      if (term) {
+        url.search = "";
+        url.searchParams.set(match.queryParam, term);
+        return url.toString();
+      }
+    }
+  }
+  url.search = "";
+  return url.toString();
+}
+
 function makeEvent(input) {
-  const item =
+  const rawItem =
     input.item ||
     {
       type: "image",
@@ -179,18 +246,31 @@ function makeEvent(input) {
       url: input.page_url || input.image_url || "",
       title: "",
     };
-  const host = hostOf(item.url || input.page_url || "");
+  const rawItemUrl = rawItem.url || input.page_url || "";
+  const host = hostOf(rawItemUrl);
   const source = input.source || sourceForHost(host);
   const cfg = SITES[source] || {};
   const originalPattern = cfg.originalUrlPattern || "";
 
   const routeCandidate = input.route || input.metadata?.via;
   const route = ROUTE_VALUES.has(routeCandidate) ? routeCandidate : undefined;
+  const surface = input.surface || surfaceForUrl(source, rawItemUrl);
+  const searchTerm =
+    normalizeSearchTerm(input.search_term) ||
+    extractSearchTermFromUrl(rawItemUrl, source);
+
+  const item = {
+    ...rawItem,
+    url: redactEventUrl(rawItemUrl, source, { allowSearchParam: true }),
+  };
 
   const images = (input.images || []).map((image, index, arr) => {
     const out = { ...image };
     if (out.variant === undefined || out.variant === null) {
       out.variant = safeRegexTest(originalPattern, out.url) ? "original" : "displayed";
+    }
+    if (out.url) {
+      out.url = redactEventUrl(out.url, source, { allowSearchParam: false });
     }
     if (out.targeted === undefined) {
       const selfTarget = new Set(["image_click", "context_menu", "tab", "sample"]);
@@ -217,6 +297,7 @@ function makeEvent(input) {
   if (input.status) event.status = input.status;
   if (input.removed === true) event.removed = true;
   if (input.comment) event.comment = input.comment;
+  if (searchTerm) event.search_term = searchTerm;
   if (input.sampling) {
     event.sampling = input.sampling;
   } else if (input.metadata?.sample) {
@@ -232,7 +313,6 @@ function makeEvent(input) {
     const n = Number(input.dwell_seconds);
     if (Number.isFinite(n) && n >= 0) event.dwell_seconds = n;
   }
-  const surface = input.surface || surfaceForUrl(source, item.url || input.page_url || "");
   if (surface) event.surface = surface;
 
   ensureCollector(event);
@@ -508,7 +588,7 @@ function setBadge(text) {
 
 async function updateBadge() {
   const {
-    enabled = false,
+    enabled = DEFAULTS.enabled,
     token = "",
     pending = [],
     counts = {},
@@ -517,7 +597,7 @@ async function updateBadge() {
     gapsState,
     sites,
   } = await api.storage.local.get({
-    enabled: false,
+    enabled: DEFAULTS.enabled,
     token: "",
     pending: [],
     counts: {},
@@ -624,13 +704,13 @@ async function enqueue(event) {
 }
 
 async function sendRaw(event, settings) {
-  if (!settings.token) {
-    await updateBadge();
-    return { ok: false, skipped: true, reason: "no_token" };
-  }
   if (!isAllowedEndpoint(settings.endpoint)) {
     await updateBadge();
     return { ok: false, skipped: true, reason: "bad_endpoint" };
+  }
+  if (!settings.token) {
+    await updateBadge();
+    return { ok: false, skipped: false, reason: "no_token" };
   }
   const endpoint = String(settings.endpoint).replace(/\/+$/, "");
   ensureCollector(event);
@@ -1122,7 +1202,13 @@ api.storage.onChanged.addListener((changes) => {
   if (changes.enabled || changes.sites || changes.token || changes.endpoint) {
     updateGapsSettings(changes).catch(() => {});
   }
-  if (changes.enabled && changes.enabled.newValue) flush();
+  if (
+    (changes.enabled && changes.enabled.newValue) ||
+    (changes.token && changes.token.newValue) ||
+    (changes.endpoint && changes.endpoint.newValue)
+  ) {
+    flush();
+  }
   if (changes.sampling && changes.sampling.newValue === false) sampleBuffer = [];
   if (
     changes.enabled ||

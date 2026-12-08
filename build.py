@@ -130,6 +130,21 @@ def load_sites() -> dict:
                 raise SystemExit(f"{site_id}: comment.resultBodySelector must be a string")
             if "confirmTimeoutMs" in comment and not isinstance(comment.get("confirmTimeoutMs"), int):
                 raise SystemExit(f"{site_id}: comment.confirmTimeoutMs must be an int")
+        search = cfg.get("search")
+        if search is not None:
+            if not isinstance(search, dict):
+                raise SystemExit(f"{site_id}: search must be an object")
+            rpp = search.get("resultPathPatterns")
+            if not isinstance(rpp, list) or not rpp or not all(isinstance(x, str) and x for x in rpp):
+                raise SystemExit(
+                    f"{site_id}: search.resultPathPatterns must be a non-empty array of strings"
+                )
+            qp = search.get("queryParam")
+            if not isinstance(qp, str) or not qp:
+                raise SystemExit(f"{site_id}: search.queryParam must be a non-empty string")
+            ds = search.get("displaySelectors", [])
+            if not isinstance(ds, list) or not all(isinstance(x, str) for x in ds):
+                raise SystemExit(f"{site_id}: search.displaySelectors must be an array of strings")
     return sites
 
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Collector Noah",
-  "version": "0.1.3",
+  "version": "0.1.5",
   "description": "Collect images you click, open, like, or save into your local Collector Noah.",
   "permissions": ["storage", "contextMenus", "tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1:8765/*"],

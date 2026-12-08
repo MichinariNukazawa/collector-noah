@@ -38,6 +38,44 @@ function surfaceForConfig(config) {
   return undefined;
 }
 
+const SEARCH_TERM_MAX_LEN = 200;
+
+function normalizeSearchTerm(value) {
+  if (typeof value !== "string") return null;
+  const normalized = value.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  return normalized.slice(0, SEARCH_TERM_MAX_LEN);
+}
+
+// FR-24 第1段: 検索結果ページの URL クエリのみから検索語を取る（フォーム入力値は読まない）。
+function extractSearchTerm(rawUrl, source, config) {
+  const search = config?.search;
+  if (!search || typeof search !== "object") return null;
+  const patterns = Array.isArray(search.resultPathPatterns) ? search.resultPathPatterns : [];
+  const queryParam = typeof search.queryParam === "string" ? search.queryParam : "";
+  if (!patterns.length || !queryParam) return null;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (sourceForHost(url.hostname) !== source) return null;
+  const matched = patterns.some((pattern) => {
+    if (typeof pattern !== "string" || !pattern) return false;
+    try {
+      return new RegExp(pattern).test(url.pathname);
+    } catch {
+      return false;
+    }
+  });
+  if (!matched) return null;
+  const raw = url.searchParams.get(queryParam);
+  if (raw === null) return null;
+  return normalizeSearchTerm(raw);
+}
+
 function safeUrl(value) {
   if (!value) return "";
   if (value.startsWith("data:")) return "[data]";
@@ -382,6 +420,10 @@ function itemEvent(item, action, images, source, extra = {}) {
   const cfg = (currentSite && currentSite().config) || null;
   const originalPattern = cfg?.originalUrlPattern || "";
   const surface = extra.surface || surfaceForConfig(cfg);
+  const searchTerm =
+    extra.search_term !== undefined
+      ? normalizeSearchTerm(extra.search_term)
+      : extractSearchTerm(location.href, source, cfg);
   const event = {
     schema: 3,
     action,
@@ -421,6 +463,7 @@ function itemEvent(item, action, images, source, extra = {}) {
     if (Number.isFinite(n) && n >= 0) event.dwell_seconds = n;
   }
   if (surface) event.surface = surface;
+  if (searchTerm) event.search_term = searchTerm;
   return event;
 }
 
@@ -454,7 +497,7 @@ function collectInventory() {
   if (!enabled || !inventoryEnabled) return;
   const { source, config } = currentSite();
   if (!config || sites[source] !== true) return;
-  if (SENSITIVE_PATH.test(location.pathname)) return;
+  if (SENSITIVE_PATH.test(location.pathname) || extractSearchTerm(location.href, source, config)) return;
   if (location.href === lastInventoryUrl) return;
   lastInventoryUrl = location.href;
 
@@ -522,7 +565,7 @@ function collectHealth() {
   if (!enabled) return;
   const { source, config } = currentSite();
   if (!config || sites[source] !== true) return;
-  if (SENSITIVE_PATH.test(location.pathname)) return;
+  if (SENSITIVE_PATH.test(location.pathname) || extractSearchTerm(location.href, source, config)) return;
   if (location.href === lastHealthUrl) return;
   lastHealthUrl = location.href;
 
@@ -1473,7 +1516,7 @@ document.addEventListener(
   true
 );
 
-api.storage.local.get({ enabled: false, sites: DEFAULT_SITES, inventory: false, sampling: false }).then((value) => {
+api.storage.local.get({ enabled: true, sites: DEFAULT_SITES, inventory: false, sampling: false }).then((value) => {
   enabled = Boolean(value.enabled);
   sites = { ...DEFAULT_SITES, ...(value.sites || {}) };
   inventoryEnabled = value.inventory === true;

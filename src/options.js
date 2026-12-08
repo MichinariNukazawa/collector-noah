@@ -4,7 +4,7 @@ const ALL_SITES = globalThis.ATELIER_SITES || {};
 const DEFAULTS = {
   endpoint: "http://127.0.0.1:8765",
   token: "",
-  enabled: false,
+  enabled: true,
   inventory: false,
   sampling: false,
   sites: Object.fromEntries(Object.keys(ALL_SITES).map((id) => [id, true])),
@@ -93,10 +93,6 @@ async function save() {
   const endpoint = normalizeEndpoint($("endpoint").value);
   const token = $("token").value.trim();
   const enabled = $("enabled").checked;
-  if (enabled && !token) {
-    setStatus("収集を始めるにはTokenが必要です。", "error");
-    return;
-  }
   if (!endpointIsValid(endpoint)) {
     setStatus("受信先は http://127.0.0.1:8765 のみ許可しています。", "error");
     return;
@@ -109,7 +105,12 @@ async function save() {
     sampling: $("sampling").checked,
     sites: readSites(),
   });
-  setStatus("保存しました。", "ok");
+  setStatus(
+    enabled && !token
+      ? "保存しました。Token未設定の間は送信せずローカルに保持します。"
+      : "保存しました。",
+    "ok",
+  );
 }
 
 async function test() {

@@ -8,6 +8,11 @@
       { "pattern": "/status/", "surface": "detail" },
       { "pattern": "^/search", "surface": "search" }
     ],
+    "search": {
+      "resultPathPatterns": ["^/search(?:/|$)"],
+      "queryParam": "q",
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "like",
@@ -53,6 +58,11 @@
     "surfacePatterns": [
       { "pattern": "/artworks/", "surface": "detail" }
     ],
+    "search": {
+      "resultPathPatterns": ["^/search\\.php$"],
+      "queryParam": "word",
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "like",
@@ -89,6 +99,11 @@
     "label": "Danbooru",
     "hosts": ["danbooru.donmai.us", "cdn.donmai.us"],
     "matches": ["*://danbooru.donmai.us/*"],
+    "search": {
+      "resultPathPatterns": ["^/posts/?$"],
+      "queryParam": "tags",
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "save",

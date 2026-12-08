@@ -359,14 +359,14 @@ async function refresh() {
     if (!status.enabled) {
       state = "停止中";
       kind = "off";
-    } else if (!status.tokenSet) {
-      state = "Token未設定";
-      kind = "off";
     } else if (status.endpointAllowed === false) {
       state = "受信先が不正です";
       kind = "off";
     } else if (queueFull) {
       state = "キュー満杯";
+      kind = "off";
+    } else if (!status.tokenSet) {
+      state = "Token未設定";
       kind = "off";
     } else if (error === "invalid token") {
       state = "Tokenが違います";
@@ -386,21 +386,23 @@ async function refresh() {
       ? `最後の受信: ${formatReceivedAt(status.lastSuccessAt)}`
       : "受信した記録はまだありません";
     $("pause").textContent = status.enabled ? "一時停止" : "再開";
-    $("retry").hidden = !status.enabled || !(status.pending > 0);
+    $("retry").hidden = !status.enabled || !status.tokenSet || !(status.pending > 0);
     $("clear").hidden = !(status.pending > 0);
     $("healthRetry").hidden = true;
 
     if (!status.enabled) {
       $("collector").textContent = "停止中";
       $("collector").className = "collector";
-    } else if (!status.tokenSet) {
-      $("collector").textContent = "Token未設定。設定を開いてください。";
-      $("collector").className = "collector error";
     } else if (status.endpointAllowed === false) {
       $("collector").textContent = "受信先が不正です。127.0.0.1:8765 を確認してください。";
       $("collector").className = "collector error";
     } else if (queueFull) {
-      $("collector").textContent = "キュー満杯。受信アプリを起動するか、未送信をクリアしてください。";
+      $("collector").textContent = status.tokenSet
+        ? "キュー満杯。受信アプリを起動するか、未送信をクリアしてください。"
+        : "キュー満杯。設定でTokenを入力して受信アプリと接続するか、未送信をクリアしてください。";
+      $("collector").className = "collector error";
+    } else if (!status.tokenSet) {
+      $("collector").textContent = "Token未設定（未送信はローカルに保持します）。設定を開いてください。";
       $("collector").className = "collector error";
     } else if (error === "invalid token") {
       $("collector").textContent = "Tokenが違います。設定を開いてください。";
@@ -492,7 +494,7 @@ function download() {
 }
 
 async function togglePause() {
-  const { enabled = false } = await api.storage.local.get({ enabled: false });
+  const { enabled = true } = await api.storage.local.get({ enabled: true });
   await api.storage.local.set({ enabled: !enabled });
   await refresh();
 }

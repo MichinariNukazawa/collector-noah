@@ -123,11 +123,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
   const extensionUrl = worker.url().split("/").slice(0, 3).join("/");
   const settings = await context.newPage();
   await settings.goto(extensionUrl + "/options.html");
-  assert.equal(await settings.getByLabel("収集を有効にする").isChecked(), false);
+  assert.equal(await settings.getByLabel("収集を有効にする").isChecked(), true);
   await settings.getByLabel("Token").fill(token);
   await settings.getByRole("button", { name: "接続テスト" }).click();
   await settings.getByText("接続OK（collector", { exact: false }).waitFor();
-  await settings.getByLabel("収集を有効にする").check();
   await settings.getByRole("button", { name: "保存", exact: true }).click();
   await settings.getByText("保存しました。", { exact: true }).waitFor();
 

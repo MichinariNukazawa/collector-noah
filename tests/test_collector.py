@@ -1,16 +1,56 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
+import shutil
+import socket
 import stat
 import tempfile
 import threading
 import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-import json
+from collector.server import (
+    DEFAULT_IMAGE_STOP_FREE_MB,
+    DEFAULT_INGEST_STOP_FREE_MB,
+    DEFAULT_MAX_DATA_BYTES,
+    DEFAULT_MAX_IMAGES_BYTES,
+    EVENT_RETENTION_DAYS,
+    Collector,
+    Handler,
+    StorageLimitError,
+    _safe_create_connection,
+    canonical_url,
+    disk_status,
+    is_safe_url,
+    referer_url,
+)
 
-from collector.server import Collector, disk_status, is_safe_url, canonical_url, referer_url
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def _fake_addrinfo(*ips: str):
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _resolver(host, port, *args, **kwargs):
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        result = []
+        for ip in ips:
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            sockaddr = (ip, port or 0, 0, 0) if family == socket.AF_INET6 else (ip, port or 0)
+            result.append((family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr))
+        return result
+
+    return _resolver
+
+
+def _disk_usage(free_bytes: int):
+    return shutil._ntuple_diskusage(total=100 * 1024**3, used=100 * 1024**3 - free_bytes, free=free_bytes)
 
 
 def _event(action: str) -> dict:
@@ -24,7 +64,15 @@ def _event(action: str) -> dict:
     }
 
 
-class CollectorImagePolicyTest(unittest.TestCase):
+class _PublicDnsMixin:
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class CollectorImagePolicyTest(_PublicDnsMixin, unittest.TestCase):
     def _run(self, action: str, download_all: bool = False) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=True, download_all=download_all)
@@ -54,8 +102,10 @@ class CollectorImagePolicyTest(unittest.TestCase):
 
 class SafeUrlTest(unittest.TestCase):
     def test_public_urls_allowed(self) -> None:
-        for url in ("https://example.com/a.jpg", "http://example.com:8080/x"):
-            self.assertTrue(is_safe_url(url), url)
+        with patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")):
+            for url in ("https://example.com/a.jpg", "http://example.com:8080/x"):
+                self.assertTrue(is_safe_url(url), url)
+        self.assertTrue(is_safe_url("https://93.184.216.34/a.jpg"))
 
     def test_private_and_obfuscated_rejected(self) -> None:
         urls = (
@@ -66,7 +116,9 @@ class SafeUrlTest(unittest.TestCase):
             "http://0x7f000001/x",
             "http://localhost/x",
             "http://localhost./x",
+            "http://sub.localhost/x",
             "http://[::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
             "http://169.254.169.254/latest/meta-data/",
             "http://metadata.google.internal/x",
             "http://printer.local/x",
@@ -76,8 +128,51 @@ class SafeUrlTest(unittest.TestCase):
         for url in urls:
             self.assertFalse(is_safe_url(url), url)
 
+    def test_dns_resolving_to_private_ips_rejected(self) -> None:
+        private_ips = (
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.10",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fe80::1%eth0",
+            "fc00::1",
+        )
+        for ip in private_ips:
+            with self.subTest(ip=ip):
+                with patch("collector.server.socket.getaddrinfo", _fake_addrinfo(ip)):
+                    self.assertFalse(is_safe_url("https://rebind.example/a.png"))
 
-class FilePermissionTest(unittest.TestCase):
+    def test_dns_mixed_public_and_private_rejected(self) -> None:
+        with patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34", "127.0.0.1")):
+            self.assertFalse(is_safe_url("https://dual.example/a.png"))
+
+    def test_dns_resolution_failure_fails_closed(self) -> None:
+        with patch("collector.server.socket.getaddrinfo", side_effect=socket.gaierror("offline")):
+            self.assertFalse(is_safe_url("https://offline.example/a.png"))
+
+    def test_safe_create_connection_pins_ip_and_blocks_rebinding(self) -> None:
+        connected = []
+
+        def fake_connect(addr, timeout=None, source_address=None):
+            connected.append(addr)
+            return object()
+
+        with (
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+            patch("collector.server.socket.create_connection", fake_connect),
+        ):
+            _safe_create_connection(("example.com", 443), timeout=5)
+        self.assertEqual(connected, [("93.184.216.34", 443)])
+
+        with patch("collector.server.socket.getaddrinfo", _fake_addrinfo("127.0.0.1")):
+            with self.assertRaises(ValueError):
+                _safe_create_connection(("rebind.example", 80), timeout=5)
+
+
+class FilePermissionTest(_PublicDnsMixin, unittest.TestCase):
     def test_files_are_private(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=True)
@@ -103,7 +198,7 @@ class TokenPathTest(unittest.TestCase):
             self.assertEqual(collector.token_path, Path(tmp) / "token")
 
 
-class EventIdempotencyTest(unittest.TestCase):
+class EventIdempotencyTest(_PublicDnsMixin, unittest.TestCase):
     def test_same_event_is_stored_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=False)
@@ -179,6 +274,100 @@ class EventIdempotencyTest(unittest.TestCase):
             )
             self.assertEqual(sum(1 for r in results if r.get("duplicate")), 7)
 
+    def test_seen_ids_persist_beyond_2000_and_256kib_after_restart(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            collector = Collector(Path(tmp), "token", download=False)
+            padding = "x" * 200
+            for idx in range(2100):
+                ev = _event("click")
+                ev["id"] = f"evt-{idx:05d}"
+                ev["item"]["body"] = padding
+                collector.handle_event(ev, "127.0.0.1")
+
+            self.assertGreater(collector.events_path.stat().st_size, 262_144)
+            self.assertTrue(collector.seen_ids_path.exists())
+            self.assertEqual(stat.S_IMODE(collector.seen_ids_path.stat().st_mode), 0o600)
+
+            restarted = Collector(Path(tmp), "token", download=False)
+            first_again = _event("click")
+            first_again["id"] = "evt-00000"
+            result = restarted.handle_event(first_again, "127.0.0.1")
+            self.assertTrue(result.get("duplicate"))
+            self.assertEqual(restarted.events_count(), 2100)
+
+    def test_legacy_events_jsonl_without_seen_ids_is_backfilled_on_startup(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            data_dir = Path(tmp)
+            padding = "y" * 200
+            lines = [
+                json.dumps(
+                    {
+                        "schema": 3,
+                        "id": f"legacy-{idx:05d}",
+                        "source": "x",
+                        "action": "click",
+                        "created_at": "2026-12-03T00:00:00Z",
+                        "item": {"type": "post", "id": str(idx), "url": "https://example.com/post/1", "body": padding},
+                        "images": [],
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+                for idx in range(2100)
+            ]
+            (data_dir / "events.jsonl").write_text("".join(lines), encoding="utf-8")
+            self.assertGreater((data_dir / "events.jsonl").stat().st_size, 262_144)
+            self.assertFalse((data_dir / "seen_ids.txt").exists())
+
+            collector = Collector(data_dir, "token", download=False)
+            self.assertTrue(collector.seen_ids_path.exists())
+            self.assertEqual(stat.S_IMODE(collector.seen_ids_path.stat().st_mode), 0o600)
+            dup = _event("click")
+            dup["id"] = "legacy-00000"
+            self.assertTrue(collector.handle_event(dup, "127.0.0.1").get("duplicate"))
+
+    def test_crash_tail_recovery_from_events_jsonl(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            data_dir = Path(tmp)
+            (data_dir / "seen_ids.txt").write_text("id-1\n", encoding="utf-8")
+            records = [
+                {"id": "id-1", "created_at": "2026-12-03T00:00:00Z"},
+                {"id": "id-2", "created_at": "2026-12-03T00:00:01Z"},
+            ]
+            (data_dir / "events.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+            )
+            collector = Collector(data_dir, "token", download=False)
+            ev = _event("click")
+            ev["id"] = "id-2"
+            self.assertTrue(collector.handle_event(ev, "127.0.0.1").get("duplicate"))
+            self.assertIn("id-2", collector.seen_ids_path.read_text(encoding="utf-8").splitlines())
+
+    def test_special_chars_in_id_roundtrip(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            collector = Collector(Path(tmp), "token", download=False)
+            weird_id = '"quoted"\nline2'
+            ev = _event("click")
+            ev["id"] = weird_id
+            collector.handle_event(ev, "127.0.0.1")
+
+            restarted = Collector(Path(tmp), "token", download=False)
+            ev2 = _event("click")
+            ev2["id"] = weird_id
+            self.assertTrue(restarted.handle_event(ev2, "127.0.0.1").get("duplicate"))
+
 
 class DiskStatusTest(unittest.TestCase):
     def test_threshold_override_marks_low(self) -> None:
@@ -190,9 +379,211 @@ class DiskStatusTest(unittest.TestCase):
 
     def test_zero_threshold_is_not_low(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"ATELIER_LOW_DISK_MB": "0"}):
+            with patch.dict(
+                os.environ,
+                {"ATELIER_LOW_DISK_MB": "0", "ATELIER_IMAGE_LOW_DISK_MB": "0"},
+            ):
                 status = disk_status(tmp)
         self.assertFalse(status["low"])
+        self.assertFalse(status["image_low"])
+
+    def test_staged_thresholds_and_diagnostics_wiring(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.shutil.disk_usage", return_value=_disk_usage(3 * 1024**3)),
+        ):
+            collector = Collector(Path(tmp), "token", download=False)
+            diag = collector.diagnostics()
+        self.assertEqual(diag["disk"]["free_mb"], 3 * 1024)
+        self.assertFalse(diag["disk"]["low"])
+        self.assertTrue(diag["disk"]["image_low"])
+        self.assertEqual(diag["disk"]["ingest_stop_free_mb"], 1024)
+        self.assertEqual(diag["disk"]["image_stop_free_mb"], 5 * 1024)
+        self.assertTrue(diag["storage"]["image_save_stopped"])
+        self.assertFalse(diag["storage"]["ingest_stopped"])
+        self.assertIsNone(diag["storage"]["event_retention_days"])
+
+
+class StorageCapacityTest(unittest.TestCase):
+    def test_defaults_match_2026_12_03_measurement(self) -> None:
+        self.assertIsNone(EVENT_RETENTION_DAYS)
+        self.assertEqual(DEFAULT_MAX_DATA_BYTES, 20 * 1024**3)
+        self.assertEqual(DEFAULT_MAX_IMAGES_BYTES, 10 * 1024**3)
+        self.assertEqual(DEFAULT_IMAGE_STOP_FREE_MB, 5 * 1024)
+        self.assertEqual(DEFAULT_INGEST_STOP_FREE_MB, 1024)
+
+    def test_image_limit_stops_images_but_keeps_events_and_recovers(self) -> None:
+        img1 = b"\x89PNG\r\n\x1a\n" + b"A" * 24
+        img2 = b"\x89PNG\r\n\x1a\n" + b"B" * 24
+        img3 = b"\x89PNG\r\n\x1a\n" + b"C" * 24
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+            patch("collector.server.shutil.disk_usage", return_value=_disk_usage(20 * 1024**3)),
+        ):
+            collector = Collector(
+                Path(tmp),
+                "token",
+                download=True,
+                max_images_bytes=len(img1),
+                max_data_bytes=10 * 1024**2,
+            )
+            fetch_calls = []
+
+            def fake_fetch(url, referer):
+                fetch_calls.append(url)
+                return img2, "image/png"
+
+            collector._fetch_image = fake_fetch
+
+            ev1 = _event("like")
+            ev1["id"] = "img-1"
+            ev1["images"][0]["data"] = base64.b64encode(img1).decode("ascii")
+            ev1["images"][0]["content_type"] = "image/png"
+            stored1 = collector.handle_event(ev1, "127.0.0.1")
+            self.assertIn("hash", stored1["images"][0])
+
+            # Inline image blocked by cumulative image limit, event still recorded
+            ev2 = _event("like")
+            ev2["id"] = "img-2"
+            ev2["images"][0]["data"] = base64.b64encode(img2).decode("ascii")
+            ev2["images"][0]["content_type"] = "image/png"
+            stored2 = collector.handle_event(ev2, "127.0.0.1")
+            self.assertNotIn("hash", stored2["images"][0])
+            self.assertEqual(stored2["images"][0]["download_error"], "image_storage_limit")
+
+            # Download path also skips origin fetch when image limit reached
+            ev3 = _event("like")
+            ev3["id"] = "img-3"
+            stored3 = collector.handle_event(ev3, "127.0.0.1")
+            self.assertEqual(fetch_calls, [])
+            self.assertEqual(stored3["images"][0]["download_error"], "image_storage_limit")
+            self.assertEqual(collector.events_count(), 3)
+
+            # Freeing image space resumes image saving
+            for p in collector.images_dir.iterdir():
+                p.unlink()
+            ev4 = _event("like")
+            ev4["id"] = "img-4"
+            ev4["images"][0]["data"] = base64.b64encode(img3).decode("ascii")
+            ev4["images"][0]["content_type"] = "image/png"
+            stored4 = collector.handle_event(ev4, "127.0.0.1")
+            self.assertIn("hash", stored4["images"][0])
+            self.assertNotIn("download_error", stored4["images"][0])
+
+    def test_low_disk_5gib_stops_images_but_keeps_events(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+            patch("collector.server.shutil.disk_usage", return_value=_disk_usage(4 * 1024**3)),
+        ):
+            collector = Collector(Path(tmp), "token", download=True)
+            collector._fetch_image = lambda *a: (_ for _ in ()).throw(AssertionError("should not fetch"))
+            ev = _event("like")
+            ev["id"] = "low5g-1"
+            ev["images"][0]["data"] = base64.b64encode(PNG_BYTES).decode("ascii")
+            ev["images"][0]["content_type"] = "image/png"
+            stored = collector.handle_event(ev, "127.0.0.1")
+            self.assertNotIn("hash", stored["images"][0])
+            self.assertEqual(stored["images"][0]["download_error"], "low_disk_space")
+            self.assertEqual(collector.events_count(), 1)
+
+    def test_low_disk_1gib_stops_ingest_http_507_and_allows_retry_after_recovery(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.collector = Collector(Path(tmp), "tok", download=False)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                body = json.dumps({**_event("click"), "id": "retry-after-disk"}).encode("utf-8")
+                with patch("collector.server.shutil.disk_usage", return_value=_disk_usage(512 * 1024**2)):
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    conn.request(
+                        "POST",
+                        "/api/collect",
+                        body=body,
+                        headers={"Content-Type": "application/json", "X-Atelier-Token": "tok"},
+                    )
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                self.assertEqual(resp.status, 507)
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["error"], "low_disk_space")
+                self.assertEqual(server.collector.events_count(), 0)
+                self.assertFalse(server.collector.seen_ids_path.exists())
+
+                with patch("collector.server.shutil.disk_usage", return_value=_disk_usage(10 * 1024**3)):
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    conn.request(
+                        "POST",
+                        "/api/collect",
+                        body=body,
+                        headers={"Content-Type": "application/json", "X-Atelier-Token": "tok"},
+                    )
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                self.assertEqual(resp.status, 201)
+                self.assertTrue(data["ok"])
+                self.assertNotIn("duplicate", data["event"])
+                self.assertEqual(server.collector.events_count(), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_total_data_limit_stops_ingest_and_preserves_existing(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+            patch("collector.server.shutil.disk_usage", return_value=_disk_usage(20 * 1024**3)),
+        ):
+            collector = Collector(Path(tmp), "tok", download=False, max_data_bytes=500)
+            ev1 = _event("click")
+            ev1["id"] = "cap-1"
+            collector.handle_event(ev1, "127.0.0.1")
+            before = collector.events_path.read_bytes()
+
+            ev2 = _event("click")
+            ev2["id"] = "cap-2"
+            with self.assertRaises(StorageLimitError) as ctx:
+                collector.handle_event(ev2, "127.0.0.1")
+            self.assertEqual(ctx.exception.code, "data_limit_exceeded")
+            self.assertEqual(collector.events_path.read_bytes(), before)
+            self.assertEqual(collector.events_count(), 1)
+
+            # Raising limit allows retry with the same ID
+            collector.max_data_bytes = 10_000
+            stored = collector.handle_event(ev2, "127.0.0.1")
+            self.assertNotIn("duplicate", stored)
+            self.assertEqual(collector.events_count(), 2)
+
+
+class EventsCountCacheTest(unittest.TestCase):
+    def test_events_count_avoids_full_rescan_and_tracks_updates(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            collector = Collector(Path(tmp), "token", download=False)
+            self.assertEqual(collector.events_count(), 0)
+            with patch.object(collector, "_index_lines_locked", wraps=collector._index_lines_locked) as spy:
+                for idx in range(5):
+                    ev = _event("click")
+                    ev["id"] = f"cnt-{idx}"
+                    collector.handle_event(ev, "127.0.0.1")
+                self.assertEqual(collector.events_count(), 5)
+                self.assertEqual(collector.events_count(), 5)
+                self.assertEqual(spy.call_count, 0)
+
+            # External append is picked up incrementally
+            with collector.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"id": "ext-1", "created_at": "2026-12-03T00:00:00Z"}) + "\n")
+            self.assertEqual(collector.events_count(), 6)
 
 
 def _v3_event() -> dict:
@@ -226,7 +617,7 @@ def _v3_event() -> dict:
     }
 
 
-class SchemaV3Test(unittest.TestCase):
+class SchemaV3Test(_PublicDnsMixin, unittest.TestCase):
     def _run(self, payload: dict) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=False)
@@ -246,7 +637,7 @@ class SchemaV3Test(unittest.TestCase):
         self.assertTrue(stored.get("removed"))
         self.assertEqual(stored.get("search_term"), "query")
         self.assertEqual(stored.get("comment"), payload["comment"])
-        self.assertEqual(stored.get("gaps"), payload["gaps"])
+        self.assertNotIn("gaps", stored)
         item = stored["item"]
         self.assertEqual(item.get("body"), "hello body")
         self.assertTrue(item.get("body_truncated"))
@@ -278,6 +669,17 @@ class SchemaV3Test(unittest.TestCase):
         self.assertEqual(stored.get("observation_route"), "page_collect")
         self.assertEqual(stored.get("route"), "page_collect")
 
+    def test_legacy_v1_drops_gaps_key(self) -> None:
+        payload = {
+            "source": "x",
+            "action": "click",
+            "page_url": "https://example.com/post/1",
+            "image_url": "https://example.com/a.jpg",
+            "gaps": {"dropped": 1},
+        }
+        stored = self._run(payload)
+        self.assertNotIn("gaps", stored)
+
 
 class CanonicalUrlTest(unittest.TestCase):
     def test_userinfo_removed(self) -> None:
@@ -290,8 +692,86 @@ class CanonicalUrlTest(unittest.TestCase):
             "http://example.com:8080/path",
         )
 
+    def test_search_query_exception_for_phase1_sites(self) -> None:
+        self.assertEqual(
+            canonical_url("https://user:pass@x.com/search?q=blue+sky&src=typed_query&token=secret#top"),
+            "https://x.com/search?q=blue+sky",
+        )
+        self.assertEqual(
+            canonical_url("https://www.pixiv.net/search.php?word=%E9%A2%A8%E6%99%AF+%E7%A9%BA&s_mode=s_tag&secret=1#frag"),
+            "https://www.pixiv.net/search.php?word=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+        )
+        self.assertEqual(
+            canonical_url("https://danbooru.donmai.us/posts?tags=1girl+solo&page=2&api_key=secret#frag"),
+            "https://danbooru.donmai.us/posts?tags=1girl+solo",
+        )
 
-class RefererTest(unittest.TestCase):
+    def test_search_query_truncated_and_normalized(self) -> None:
+        raw = "  " + ("a" * 120) + "   " + ("b" * 120) + "  "
+        out = canonical_url(f"https://x.com/search?q={raw}&secret=1")
+        expected_term = ("a" * 120) + " " + ("b" * 79)
+        self.assertEqual(out, f"https://x.com/search?q={expected_term.replace(' ', '+')}")
+
+    def test_search_query_stripped_outside_search_pages_and_when_disabled(self) -> None:
+        self.assertEqual(
+            canonical_url("https://x.com/home?q=not_search&secret=1"),
+            "https://x.com/home",
+        )
+        self.assertEqual(
+            canonical_url("https://danbooru.donmai.us/posts/12345?tags=not_search&api_key=secret"),
+            "https://danbooru.donmai.us/posts/{id}",
+        )
+        self.assertEqual(
+            canonical_url("https://www.pixiv.net/artworks/12345?word=not_search"),
+            "https://www.pixiv.net/artworks/{id}",
+        )
+        self.assertEqual(
+            canonical_url("https://evilx.com/search?q=not_search"),
+            "https://evilx.com/search",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dmm.co.jp/search/?searchstr=phase2&secret=1"),
+            "https://www.dmm.co.jp/search/",
+        )
+        self.assertEqual(
+            canonical_url("https://x.com/search?q=cat", allow_search_query=False),
+            "https://x.com/search",
+        )
+
+    def test_handle_event_normalizes_search_term_and_keeps_search_url_param(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("collector.server.socket.getaddrinfo", _fake_addrinfo("93.184.216.34")),
+        ):
+            collector = Collector(Path(tmp), "token", download=False)
+            payload = {
+                "schema": 3,
+                "id": "search-norm-1",
+                "source": "x",
+                "action": "click",
+                "item": {
+                    "type": "image",
+                    "id": None,
+                    "url": "https://user:pass@x.com/search?q=blue+sky&token=secret#frag",
+                },
+                "images": [{"url": "https://pbs.twimg.com/media/AAA?format=jpg&token=img_secret"}],
+                "search_term": "  " + ("あ" * 210) + "  ",
+            }
+            stored = collector.handle_event(payload, "127.0.0.1")
+            self.assertEqual(stored["item"]["url"], "https://x.com/search?q=blue+sky")
+            self.assertEqual(stored["images"][0]["url"], "https://pbs.twimg.com/media/AAA")
+            self.assertEqual(stored["search_term"], "あ" * 200)
+
+            blank = {
+                **payload,
+                "id": "search-norm-2",
+                "search_term": "   \t\n  ",
+            }
+            stored_blank = collector.handle_event(blank, "127.0.0.1")
+            self.assertNotIn("search_term", stored_blank)
+
+
+class RefererTest(_PublicDnsMixin, unittest.TestCase):
     def test_referer_canonicalized_arg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=True)
@@ -353,7 +833,7 @@ class RefererTest(unittest.TestCase):
         self.assertNotIn("#", ref)
 
 
-class DownloadErrorTest(unittest.TestCase):
+class DownloadErrorTest(_PublicDnsMixin, unittest.TestCase):
     def _run(self, de) -> str | None:
         with tempfile.TemporaryDirectory() as tmp:
             collector = Collector(Path(tmp), "token", download=False)

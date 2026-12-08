@@ -11,6 +11,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import http.client
 import ipaddress
 import json
 import mimetypes
@@ -19,13 +20,13 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +36,7 @@ from typing import Any
 from collector.gaps import MAX_BODY as MAX_GAP_BODY
 from collector.gaps import GapStore, decode_json, valid_submission
 
-VERSION = "0.1.3"
+VERSION = "0.1.6"
 MAX_BODY = 1_000_000
 MAX_INLINE_IMAGE = 675_000
 IMAGE_DATA_KEYS = ("data", "blob", "base64", "content", "image_data", "data_url")
@@ -56,26 +57,82 @@ ALLOWED_IMAGE_TYPES = {
 }
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
+# 容量・保持の運用パラメータ既定値（2026-12-03 の実測に基づき固定。環境変数または引数で上書き可）
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+EVENT_RETENTION_DAYS: int | None = None          # イベント保持: 無期限
+DEFAULT_MAX_DATA_BYTES = 20 * GIB                # 受信側データ全体の上限: 20 GiB
+DEFAULT_MAX_IMAGES_BYTES = 10 * GIB              # 画像の累積上限: 10 GiB
+DEFAULT_IMAGE_STOP_FREE_MB = 5 * 1024            # 空き 5 GiB 未満で画像保存を停止
+DEFAULT_INGEST_STOP_FREE_MB = 1 * 1024           # 空き 1 GiB 未満で新規受付を停止
 
-def disk_status(path: str | Path, threshold_mb: int | None = None) -> dict[str, Any]:
-    """Return free space and the low-disk flag for a data directory.
+SEEN_IDS_FILENAME = "seen_ids.txt"
+SEEN_TAIL_RECOVERY_BYTES = 65_536
+HARDEN_MARKER_FILENAME = ".permissions_hardened"
 
-    The threshold is in MiB. ``ATELIER_LOW_DISK_MB`` overrides the default
-    (1024 MiB = 1 GiB) for tests and operations.
+
+class StorageLimitError(OSError):
+    """Raised when receiver storage limits prevent accepting a new record."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+class _ImageStorageLimitError(OSError):
+    """Raised when image saving must stop while event recording continues."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def disk_status(
+    path: str | Path,
+    threshold_mb: int | None = None,
+    image_threshold_mb: int | None = None,
+) -> dict[str, Any]:
+    """Return free space and staged low-disk flags for a data directory.
+
+    Thresholds are in MiB:
+    - ``ATELIER_LOW_DISK_MB`` overrides the ingest-stop threshold (default 1024 MiB = 1 GiB).
+    - ``ATELIER_IMAGE_LOW_DISK_MB`` overrides the image-stop threshold (default 5120 MiB = 5 GiB).
     """
     if threshold_mb is None:
-        raw = os.environ.get("ATELIER_LOW_DISK_MB", "1024")
-        try:
-            threshold_mb = int(raw)
-        except ValueError:
-            threshold_mb = 1024
+        threshold_mb = _env_int("ATELIER_LOW_DISK_MB", DEFAULT_INGEST_STOP_FREE_MB)
     threshold_mb = max(0, threshold_mb)
+    if image_threshold_mb is None:
+        image_threshold_mb = _env_int("ATELIER_IMAGE_LOW_DISK_MB", DEFAULT_IMAGE_STOP_FREE_MB)
+    image_threshold_mb = max(0, image_threshold_mb)
     try:
         free = shutil.disk_usage(str(path)).free
     except OSError:
-        return {"free_mb": 0, "low": True}
-    free_mb = int(free // (1024 * 1024))
-    return {"free_mb": free_mb, "low": free_mb < threshold_mb}
+        return {
+            "free_mb": 0,
+            "low": True,
+            "image_low": True,
+            "ingest_stop_free_mb": threshold_mb,
+            "image_stop_free_mb": image_threshold_mb,
+        }
+    free_mb = int(free // MIB)
+    return {
+        "free_mb": free_mb,
+        "low": free_mb < threshold_mb,
+        "image_low": free_mb < image_threshold_mb,
+        "ingest_stop_free_mb": threshold_mb,
+        "image_stop_free_mb": image_threshold_mb,
+    }
 
 
 def now_iso() -> str:
@@ -97,17 +154,9 @@ def _ip_candidate(host: str):
         return None
 
 
-def _is_private_host(host: str) -> bool:
-    host = _normalize_host(host)
-    if not host:
-        return True
-    if host in {"localhost", "metadata.google.internal"}:
-        return True
-    if host.endswith(".local") or host.endswith(".internal"):
-        return True
-    ip = _ip_candidate(host)
-    if ip is None:
-        return False
+def _is_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
         ip.is_private
         or ip.is_loopback
@@ -116,6 +165,39 @@ def _is_private_host(host: str) -> bool:
         or ip.is_multicast
         or ip.is_unspecified
     )
+
+
+def _resolve_host_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    seen: set[str] = set()
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        if raw_ip in seen:
+            continue
+        seen.add(raw_ip)
+        addresses.append(ipaddress.ip_address(raw_ip))
+    return addresses
+
+
+def _is_private_host(host: str) -> bool:
+    host = _normalize_host(host)
+    if not host:
+        return True
+    if host in {"localhost", "metadata.google.internal"}:
+        return True
+    if host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+        return True
+    ip = _ip_candidate(host)
+    if ip is not None:
+        return _is_private_ip(ip)
+    try:
+        resolved = _resolve_host_ips(host)
+    except (OSError, ValueError):
+        return True
+    if not resolved:
+        return True
+    return any(_is_private_ip(addr) for addr in resolved)
 
 
 def is_safe_url(url: str | None) -> bool:
@@ -133,8 +215,49 @@ def is_safe_url(url: str | None) -> bool:
     return True
 
 
-def canonical_url(value: str | None) -> str:
-    """Strip query/fragment and redact user/item identifiers in the path."""
+SEARCH_TERM_MAX_LEN = 200
+# FR-24 第1段（x / pixiv / danbooru）の検索結果ページ URL クエリ例外。
+# sites.json の search 設定との一致は tests/test_contracts.py で検証する。
+SEARCH_URL_RULES: tuple[tuple[str, tuple[str, ...], tuple[re.Pattern[str], ...], str], ...] = (
+    ("x", ("x.com", "twitter.com"), (re.compile(r"^/search(?:/|$)"),), "q"),
+    ("pixiv", ("pixiv.net",), (re.compile(r"^/search\.php$"),), "word"),
+    ("danbooru", ("danbooru.donmai.us",), (re.compile(r"^/posts/?$"),), "tags"),
+)
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def _normalize_search_term(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()[:SEARCH_TERM_MAX_LEN]
+
+
+def _extract_allowed_search_query(host: str, path: str, query: str) -> str:
+    if not query:
+        return ""
+    for _site_id, hosts, patterns, param in SEARCH_URL_RULES:
+        if not any(_host_matches(host, domain) for domain in hosts):
+            continue
+        if not any(pattern.search(path) for pattern in patterns):
+            continue
+        params = urllib.parse.parse_qs(query, keep_blank_values=False)
+        values = params.get(param)
+        if not values:
+            return ""
+        term = _normalize_search_term(values[0])
+        if not term:
+            return ""
+        return urllib.parse.urlencode([(param, term)])
+    return ""
+
+
+def canonical_url(value: str | None, *, allow_search_query: bool = True) -> str:
+    """Strip query/fragment/userinfo and redact user/item identifiers in the path.
+
+    When ``allow_search_query`` is True, keep only the configured search-term
+    query parameter on matching search result pages (FR-24 / §10.2 exception).
+    """
     if not value:
         return ""
     try:
@@ -144,19 +267,25 @@ def canonical_url(value: str | None) -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return ""
     host = parsed.hostname.lower()
-    path = parsed.path or "/"
-    if host.endswith("x.com") or host.endswith("twitter.com"):
+    raw_path = parsed.path or "/"
+    kept_query = (
+        _extract_allowed_search_query(host, raw_path, parsed.query)
+        if allow_search_query
+        else ""
+    )
+    path = raw_path
+    if _host_matches(host, "x.com") or _host_matches(host, "twitter.com"):
         path = re.sub(r"^/[^/]+/status/\d+", "/{user}/status/{id}", path)
-    elif host.endswith("pixiv.net"):
+    elif _host_matches(host, "pixiv.net"):
         path = re.sub(r"^/artworks/\d+", "/artworks/{id}", path)
         path = re.sub(r"^/users/\d+", "/users/{id}", path)
-    elif host.endswith("danbooru.donmai.us"):
+    elif _host_matches(host, "danbooru.donmai.us"):
         path = re.sub(r"^/posts/\d+", "/posts/{id}", path)
     path = re.sub(r"/\d{3,}", "/{id}", path)
     netloc = parsed.netloc
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[-1]
-    return urllib.parse.urlunparse((parsed.scheme, netloc, path, "", "", ""))
+    return urllib.parse.urlunparse((parsed.scheme, netloc, path, "", kept_query, ""))
 
 
 def referer_url(value: str | None) -> str:
@@ -194,11 +323,11 @@ def public_event(event: dict[str, Any]) -> dict[str, Any]:
         "item": {
             "type": item.get("type", ""),
             "id": item.get("id"),
-            "url": canonical_url(str(item.get("url") or "")),
+            "url": canonical_url(str(item.get("url") or ""), allow_search_query=False),
         },
         "images": [
             {
-                "url": canonical_url(str(image.get("url") or "")),
+                "url": canonical_url(str(image.get("url") or ""), allow_search_query=False),
                 "hash": image.get("hash", ""),
                 "content_type": image.get("content_type", ""),
                 "width": image.get("width"),
@@ -241,6 +370,60 @@ def _sanitize_signature(value: str) -> str:
     return " | ".join(parts)[:300]
 
 
+def _safe_create_connection(
+    address: tuple[str, int],
+    timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Resolve DNS once, verify all IPs are public, and connect directly to a validated IP."""
+    host, port = address
+    normalized = _normalize_host(str(host))
+    if (
+        not normalized
+        or normalized in {"localhost", "metadata.google.internal"}
+        or normalized.endswith(".localhost")
+        or normalized.endswith(".local")
+        or normalized.endswith(".internal")
+    ):
+        raise ValueError(f"unsafe host: {host!r}")
+    ip = _ip_candidate(normalized)
+    if ip is not None:
+        if _is_private_ip(ip):
+            raise ValueError(f"unsafe ip: {ip}")
+        ips = [ip]
+    else:
+        ips = _resolve_host_ips(normalized)
+        if not ips or any(_is_private_ip(addr) for addr in ips):
+            raise ValueError(f"unsafe host: {host!r}")
+    last_error: OSError | None = None
+    for addr in ips:
+        try:
+            return socket.create_connection((str(addr), port), timeout, source_address)
+        except OSError as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise OSError("no address resolved")
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    _create_connection = staticmethod(_safe_create_connection)
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    _create_connection = staticmethod(_safe_create_connection)
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SafeHTTPSConnection, req, context=self._context)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not is_safe_url(newurl):
@@ -248,7 +431,123 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+_OPENER = urllib.request.build_opener(
+    _SafeHTTPHandler(),
+    _SafeHTTPSHandler(),
+    _SafeRedirectHandler(),
+)
+
+
+def _chmod_if_needed(path: Path, mode: int) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if stat.S_IMODE(st.st_mode) == mode:
+        return False
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        return False
+    return True
+
+
+def _dir_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _scan_dir_bytes(path: Path) -> tuple[int, bool]:
+    total = 0
+    has_subdirs = False
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            has_subdirs = True
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total, has_subdirs
+
+
+def _encode_seen_id(event_id: str) -> str:
+    if "\n" in event_id or "\r" in event_id or event_id.startswith('"'):
+        return json.dumps(event_id, ensure_ascii=False)
+    return event_id
+
+
+def _decode_seen_id(line: str) -> str | None:
+    text = line.rstrip("\r\n")
+    if not text:
+        return None
+    if text.startswith('"'):
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            return text
+        return value if isinstance(value, str) and value else None
+    return text
+
+
+def _read_harden_marker(data_dir: Path) -> dict[str, Any] | None:
+    marker = data_dir / HARDEN_MARKER_FILENAME
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_harden_marker(data_dir: Path, stamp: tuple[int, int, int], has_subdirs: bool) -> None:
+    marker = data_dir / HARDEN_MARKER_FILENAME
+    payload = json.dumps(
+        {
+            "images_mtime_ns": stamp[0],
+            "images_ctime_ns": stamp[1],
+            "images_size": stamp[2],
+            "has_subdirs": has_subdirs,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=data_dir, prefix=".permissions-", delete=False
+        ) as tmp:
+            temp_path = Path(tmp.name)
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, marker)
+    except OSError:
+        pass
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _marker_matches(marker: dict[str, Any] | None, stamp: tuple[int, int, int] | None) -> bool:
+    if marker is None or stamp is None:
+        return False
+    return (
+        marker.get("images_mtime_ns") == stamp[0]
+        and marker.get("images_ctime_ns") == stamp[1]
+        and marker.get("images_size") == stamp[2]
+        and marker.get("has_subdirs") is False
+    )
 
 
 def _append_jsonl(path: Path, record: dict[str, Any], lock: threading.Lock) -> None:
@@ -326,19 +625,58 @@ class Collector:
         download: bool = True,
         download_all: bool = False,
         token_path: Path | None = None,
+        *,
+        max_data_bytes: int | None = None,
+        max_images_bytes: int | None = None,
+        image_stop_free_mb: int | None = None,
+        ingest_stop_free_mb: int | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.events_path = data_dir / "events.jsonl"
+        self.seen_ids_path = data_dir / SEEN_IDS_FILENAME
         self.inventory_path = data_dir / "inventory.jsonl"
         self.images_dir = data_dir / "images"
         self.token = token
         self.token_path = token_path or (data_dir / "token")
         self.download = download
         self.download_all = download_all
+        self.max_data_bytes = (
+            max(0, max_data_bytes)
+            if max_data_bytes is not None
+            else _env_int("ATELIER_MAX_DATA_BYTES", DEFAULT_MAX_DATA_BYTES)
+        )
+        self.max_images_bytes = (
+            max(0, max_images_bytes)
+            if max_images_bytes is not None
+            else _env_int("ATELIER_MAX_IMAGES_BYTES", DEFAULT_MAX_IMAGES_BYTES)
+        )
+        self.image_stop_free_mb = (
+            max(0, image_stop_free_mb)
+            if image_stop_free_mb is not None
+            else _env_int("ATELIER_IMAGE_LOW_DISK_MB", DEFAULT_IMAGE_STOP_FREE_MB)
+        )
+        self.ingest_stop_free_mb = (
+            max(0, ingest_stop_free_mb)
+            if ingest_stop_free_mb is not None
+            else _env_int("ATELIER_LOW_DISK_MB", DEFAULT_INGEST_STOP_FREE_MB)
+        )
         self.lock = threading.Lock()
         self.seen_lock = threading.Lock()
-        self._seen = deque()
+        self._storage_lock = threading.Lock()
         self._seen_set: set[str] = set()
+        self._event_index: list[tuple[int, int, bool, datetime | None]] = []
+        self._non_blank_count = 0
+        self._valid_count = 0
+        self._events_synced = False
+        self._events_ino: int | None = None
+        self._events_size = 0
+        self._events_mtime_ns = 0
+        self._events_ends_newline = True
+        self._images_bytes = 0
+        self._images_dir_stamp: tuple[int, int, int] | None = None
+        self._images_has_subdirs = False
+        self._last_ingest_stop: str | None = None
+        self._last_image_stop: str | None = None
         self.started_at = time.time()
         self._load_seen_ids()
         self.gaps = GapStore(data_dir)
@@ -354,34 +692,256 @@ class Collector:
         while not stop.wait(3600):
             self._maintain_gaps()
 
-    def _load_seen_ids(self) -> None:
+    def _disk_status(self) -> dict[str, Any]:
+        return disk_status(
+            self.data_dir,
+            threshold_mb=self.ingest_stop_free_mb,
+            image_threshold_mb=self.image_stop_free_mb,
+        )
+
+    def _current_images_bytes(self, *, force_refresh: bool = False) -> int:
+        with self._storage_lock:
+            stamp = _dir_stamp(self.images_dir)
+            if stamp is None:
+                self._images_bytes = 0
+                self._images_dir_stamp = None
+                self._images_has_subdirs = False
+                return 0
+            need_scan = (
+                force_refresh
+                or self._images_dir_stamp != stamp
+                or self._images_has_subdirs
+                or (self.max_images_bytes > 0 and self._images_bytes >= self.max_images_bytes)
+            )
+            if need_scan:
+                total, has_subdirs = _scan_dir_bytes(self.images_dir)
+                self._images_bytes = total
+                self._images_dir_stamp = _dir_stamp(self.images_dir)
+                self._images_has_subdirs = has_subdirs
+            return self._images_bytes
+
+    def _current_data_bytes(self, *, force_refresh: bool = False) -> int:
+        total = 0
+        try:
+            with os.scandir(self.data_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.name == "images" and entry.is_dir(follow_symlinks=False):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            total += _scan_dir_bytes(Path(entry.path))[0]
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return total + self._current_images_bytes(force_refresh=force_refresh)
+
+    def _log_ingest_transition(self, stop: tuple[str, str] | None) -> None:
+        code = stop[0] if stop is not None else None
+        if code == self._last_ingest_stop:
+            return
+        if stop is not None:
+            print(f"[collector] WARNING: ingest stopped ({stop[0]}: {stop[1]})")
+        else:
+            print("[collector] INFO: ingest resumed (storage capacity recovered)")
+        self._last_ingest_stop = code
+
+    def _log_image_transition(self, code: str | None) -> None:
+        if code == self._last_image_stop:
+            return
+        if code is not None:
+            print(f"[collector] WARNING: image saving stopped ({code})")
+        else:
+            print("[collector] INFO: image saving resumed (storage capacity recovered)")
+        self._last_image_stop = code
+
+    def _ingest_stop_reason(self, extra_bytes: int = 0) -> tuple[str, str] | None:
+        disk = self._disk_status()
+        if disk["low"]:
+            return (
+                "low_disk_space",
+                f"free disk space below {self.ingest_stop_free_mb} MiB",
+            )
+        if self.max_data_bytes > 0:
+            data_bytes = self._current_data_bytes()
+            over = (
+                data_bytes >= self.max_data_bytes
+                if extra_bytes == 0
+                else data_bytes + extra_bytes > self.max_data_bytes
+            )
+            if over:
+                data_bytes = self._current_data_bytes(force_refresh=True)
+                over = (
+                    data_bytes >= self.max_data_bytes
+                    if extra_bytes == 0
+                    else data_bytes + extra_bytes > self.max_data_bytes
+                )
+            if over:
+                return (
+                    "data_limit_exceeded",
+                    f"collector data size limit reached ({self.max_data_bytes} bytes)",
+                )
+        return None
+
+    def _check_ingest_capacity(self, extra_bytes: int = 0) -> None:
+        stop = self._ingest_stop_reason(extra_bytes=extra_bytes)
+        self._log_ingest_transition(stop)
+        if stop is not None:
+            raise StorageLimitError(stop[0], stop[1])
+
+    def _image_stop_reason(self, extra_bytes: int = 0) -> str | None:
+        disk = self._disk_status()
+        if disk["image_low"]:
+            self._log_image_transition("low_disk_space")
+            return "low_disk_space"
+        if self.max_images_bytes > 0:
+            images_bytes = self._current_images_bytes()
+            over = (
+                images_bytes >= self.max_images_bytes
+                if extra_bytes == 0
+                else images_bytes + extra_bytes > self.max_images_bytes
+            )
+            if over:
+                images_bytes = self._current_images_bytes(force_refresh=True)
+                over = (
+                    images_bytes >= self.max_images_bytes
+                    if extra_bytes == 0
+                    else images_bytes + extra_bytes > self.max_images_bytes
+                )
+            if over:
+                self._log_image_transition("image_storage_limit")
+                return "image_storage_limit"
+        if extra_bytes > 0 and self.max_data_bytes > 0:
+            data_bytes = self._current_data_bytes()
+            if data_bytes + extra_bytes > self.max_data_bytes:
+                data_bytes = self._current_data_bytes(force_refresh=True)
+                if data_bytes + extra_bytes > self.max_data_bytes:
+                    self._log_image_transition("image_storage_limit")
+                    return "image_storage_limit"
+        if extra_bytes == 0:
+            self._log_image_transition(None)
+        return None
+
+    def storage_status(self) -> dict[str, Any]:
+        disk = self._disk_status()
+        images_bytes = self._current_images_bytes()
+        data_bytes = self._current_data_bytes()
+        data_limit_reached = self.max_data_bytes > 0 and data_bytes >= self.max_data_bytes
+        images_limit_reached = self.max_images_bytes > 0 and images_bytes >= self.max_images_bytes
+        return {
+            "event_retention_days": EVENT_RETENTION_DAYS,
+            "data_bytes": data_bytes,
+            "max_data_bytes": self.max_data_bytes,
+            "data_limit_reached": data_limit_reached,
+            "images_bytes": images_bytes,
+            "max_images_bytes": self.max_images_bytes,
+            "images_limit_reached": images_limit_reached,
+            "image_save_stopped": bool(disk["image_low"] or images_limit_reached),
+            "ingest_stopped": bool(disk["low"] or data_limit_reached),
+        }
+
+    def _write_seen_ids_atomic(self, ids: list[str]) -> None:
+        self.seen_ids_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(_encode_seen_id(event_id) + "\n" for event_id in ids).encode("utf-8")
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.seen_ids_path.parent, prefix=".seen_ids-", delete=False
+            ) as tmp:
+                temp_path = Path(tmp.name)
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, self.seen_ids_path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    def _append_seen_ids(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        self.seen_ids_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(_encode_seen_id(event_id) + "\n" for event_id in ids)
+        with self.seen_lock:
+            with self.seen_ids_path.open("a", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _chmod_if_needed(self.seen_ids_path, 0o600)
+
+    def _recover_tail_seen_ids(self) -> None:
         if not self.events_path.exists():
             return
         try:
             with self.events_path.open("rb") as fh:
                 fh.seek(0, 2)
                 size = fh.tell()
-                fh.seek(max(0, size - 262144))
+                start = max(0, size - SEEN_TAIL_RECOVERY_BYTES)
+                fh.seek(start)
+                if start > 0:
+                    fh.readline()
                 data = fh.read().decode("utf-8", "ignore")
         except OSError:
             return
-        for line in data.splitlines()[-2000:]:
+        missing: list[str] = []
+        with self.seen_lock:
+            for line in data.splitlines():
+                record = _decode_jsonl_record(line)
+                if record is None:
+                    continue
+                event_id = record.get("id")
+                if isinstance(event_id, str) and event_id and event_id not in self._seen_set:
+                    self._seen_set.add(event_id)
+                    missing.append(event_id)
+        if missing:
             try:
-                event_id = json.loads(line).get("id")
-            except Exception:
-                continue
-            self._remember(event_id)
+                self._append_seen_ids(missing)
+            except OSError:
+                pass
+
+    def _load_seen_ids(self) -> None:
+        if self.seen_ids_path.exists():
+            try:
+                with self.seen_ids_path.open("r", encoding="utf-8") as fh:
+                    loaded = {
+                        event_id
+                        for line in fh
+                        if (event_id := _decode_seen_id(line)) is not None
+                    }
+                with self.seen_lock:
+                    self._seen_set.update(loaded)
+            except OSError:
+                pass
+            self._recover_tail_seen_ids()
+            return
+
+        if not self.events_path.exists():
+            return
+
+        # 後方互換: seen_ids.txt 未作成の既存 events.jsonl から全件 ID を移行・復元する。
+        # 同じ 1 パスでイベント索引も同時に構築する。
+        backfilled: list[str] = []
+        with self.lock:
+            self._sync_events_index_locked(collect_ids=backfilled)
+        if backfilled:
+            unique_ids: list[str] = []
+            with self.seen_lock:
+                for event_id in backfilled:
+                    if event_id not in self._seen_set:
+                        self._seen_set.add(event_id)
+                        unique_ids.append(event_id)
+            try:
+                self._write_seen_ids_atomic(unique_ids)
+            except OSError:
+                pass
 
     def _remember(self, event_id: str | None) -> None:
         if not event_id:
             return
         with self.seen_lock:
-            if event_id in self._seen_set:
-                return
-            if len(self._seen) >= 2000:
-                old = self._seen.popleft()
-                self._seen_set.discard(old)
-            self._seen.append(event_id)
             self._seen_set.add(event_id)
 
     def _claim(self, event_id: str) -> bool:
@@ -391,23 +951,137 @@ class Collector:
         with self.seen_lock:
             if event_id in self._seen_set:
                 return False
-            self._seen.append(event_id)
             self._seen_set.add(event_id)
-            if len(self._seen) > 2000:
-                old = self._seen.popleft()
-                self._seen_set.discard(old)
             return True
 
     def _forget(self, event_id: str) -> None:
         """処理に失敗したIDを解放し、再送を受け付けられるようにする。"""
         with self.seen_lock:
-            if event_id not in self._seen_set:
-                return
             self._seen_set.discard(event_id)
-            try:
-                self._seen.remove(event_id)
-            except ValueError:
-                pass
+
+    def _reset_events_index_locked(self) -> None:
+        self._event_index = []
+        self._non_blank_count = 0
+        self._valid_count = 0
+        self._events_ino = None
+        self._events_size = 0
+        self._events_mtime_ns = 0
+        self._events_ends_newline = True
+        self._events_synced = True
+
+    def _index_lines_locked(
+        self,
+        fh,
+        start_offset: int,
+        collect_ids: list[str] | None = None,
+    ) -> None:
+        pos = start_offset
+        last_byte_nl = self._events_ends_newline if start_offset > 0 else True
+        while True:
+            raw = fh.readline()
+            if not raw:
+                break
+            length = len(raw)
+            last_byte_nl = raw.endswith(b"\n")
+            stripped = raw.strip()
+            if not stripped:
+                self._event_index.append((pos, length, False, None))
+            else:
+                self._non_blank_count += 1
+                record = _decode_jsonl_record(raw.decode("utf-8", "replace"))
+                if record is None:
+                    self._event_index.append((pos, length, False, None))
+                else:
+                    self._valid_count += 1
+                    try:
+                        created_at = _event_datetime(record.get("created_at"))
+                    except ValueError:
+                        created_at = None
+                    self._event_index.append((pos, length, True, created_at))
+                    if collect_ids is not None:
+                        event_id = record.get("id")
+                        if isinstance(event_id, str) and event_id:
+                            collect_ids.append(event_id)
+            pos += length
+        self._events_ends_newline = last_byte_nl
+
+    def _sync_events_index_locked(self, collect_ids: list[str] | None = None) -> None:
+        try:
+            st = self.events_path.stat()
+        except FileNotFoundError:
+            self._reset_events_index_locked()
+            return
+        if (
+            self._events_synced
+            and collect_ids is None
+            and self._events_ino == st.st_ino
+            and self._events_size == st.st_size
+            and self._events_mtime_ns == st.st_mtime_ns
+        ):
+            return
+
+        incremental = (
+            self._events_synced
+            and collect_ids is None
+            and self._events_ino == st.st_ino
+            and st.st_size > self._events_size
+            and self._events_ends_newline
+        )
+        start = self._events_size if incremental else 0
+        if not incremental:
+            self._event_index = []
+            self._non_blank_count = 0
+            self._valid_count = 0
+            self._events_ends_newline = True
+
+        with self.events_path.open("rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            self._index_lines_locked(fh, start, collect_ids=collect_ids)
+            final_st = os.fstat(fh.fileno())
+        self._events_ino = final_st.st_ino
+        self._events_size = final_st.st_size
+        self._events_mtime_ns = final_st.st_mtime_ns
+        self._events_synced = True
+
+    def _append_event_record(self, event: dict[str, Any], line_bytes: bytes) -> None:
+        self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            created_at = _event_datetime(event.get("created_at"))
+        except ValueError:
+            created_at = None
+        with self.lock:
+            can_update_index = False
+            if self._events_synced:
+                try:
+                    pre_st = self.events_path.stat()
+                    can_update_index = (
+                        self._events_ino == pre_st.st_ino
+                        and self._events_size == pre_st.st_size
+                        and self._events_mtime_ns == pre_st.st_mtime_ns
+                        and self._events_ends_newline
+                    )
+                except FileNotFoundError:
+                    can_update_index = self._events_size == 0
+
+            with self.events_path.open("ab") as fh:
+                offset = fh.tell()
+                fh.write(line_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+                post_st = os.fstat(fh.fileno())
+            _chmod_if_needed(self.events_path, 0o600)
+
+            if can_update_index:
+                self._event_index.append((offset, len(line_bytes), True, created_at))
+                self._non_blank_count += 1
+                self._valid_count += 1
+                self._events_ino = post_st.st_ino
+                self._events_size = post_st.st_size
+                self._events_mtime_ns = post_st.st_mtime_ns
+                self._events_ends_newline = True
+            else:
+                self._events_synced = False
 
     def handle_event(self, payload: dict[str, Any], remote: str) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -441,6 +1115,8 @@ class Collector:
             return {"id": event["id"], "duplicate": True}
 
         try:
+            self._check_ingest_capacity(extra_bytes=0)
+
             event.setdefault("created_at", now_iso())
             event.setdefault("source", "other")
             event.setdefault(
@@ -456,13 +1132,19 @@ class Collector:
                 event["observation_route"] = route
             elif isinstance(via, str) and via in OBSERVATION_ROUTES:
                 event["observation_route"] = via
-            item["url"] = canonical_url(item_url)
+            if "search_term" in event:
+                raw_term = event.pop("search_term")
+                if isinstance(raw_term, str):
+                    normalized_term = _normalize_search_term(raw_term)
+                    if normalized_term:
+                        event["search_term"] = normalized_term
+            item["url"] = canonical_url(item_url, allow_search_query=True)
 
             referer = referer_url(item_url)
 
             for image in images:
                 original_url = str(image["url"])
-                image["url"] = canonical_url(original_url)
+                image["url"] = canonical_url(original_url, allow_search_query=False)
                 image.pop("hash", None)
                 de = image.get("download_error")
                 if isinstance(de, str):
@@ -471,22 +1153,38 @@ class Collector:
                 for key in IMAGE_DATA_KEYS:
                     image.pop(key, None)
                 if inline is not None:
-                    self._save_inline_image(image, inline)
+                    stop_reason = self._image_stop_reason(extra_bytes=0)
+                    if stop_reason is not None:
+                        image["download_error"] = stop_reason
+                    else:
+                        self._save_inline_image(image, inline)
                 elif not image.get("download_error") and self.download and (
                     self.download_all or action in DOWNLOAD_ACTIONS
                 ):
-                    try:
-                        data, content_type = self._fetch_image(original_url, referer)
-                        if not _looks_like_image(data, content_type):
-                            raise ValueError("not a supported raster image")
-                        self._save_image(image, data, content_type)
-                    except Exception as exc:  # download failure is not fatal
-                        image["download_error"] = _clean_error(exc)
+                    stop_reason = self._image_stop_reason(extra_bytes=0)
+                    if stop_reason is not None:
+                        image["download_error"] = stop_reason
+                    else:
+                        try:
+                            data, content_type = self._fetch_image(original_url, referer)
+                            if not _looks_like_image(data, content_type):
+                                raise ValueError("not a supported raster image")
+                            self._save_image(image, data, content_type)
+                        except _ImageStorageLimitError as exc:
+                            image["download_error"] = exc.code
+                        except Exception as exc:  # download failure is not fatal
+                            image["download_error"] = _clean_error(exc)
 
-            _append_jsonl(self.events_path, event, self.lock)
+            line_bytes = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            self._check_ingest_capacity(extra_bytes=len(line_bytes))
+            self._append_event_record(event, line_bytes)
         except Exception:
             self._forget(event["id"])
             raise
+        try:
+            self._append_seen_ids([event["id"]])
+        except OSError:
+            print("[collector] WARNING: failed to persist seen_ids entry")
         return event
 
     def _save_inline_image(self, image: dict[str, Any], encoded: Any) -> None:
@@ -505,6 +1203,8 @@ class Collector:
 
         try:
             self._save_image(image, data, content_type.lower())
+        except _ImageStorageLimitError as exc:
+            image["download_error"] = exc.code
         except OSError:
             image["download_error"] = "image_write_failed"
         else:
@@ -513,9 +1213,15 @@ class Collector:
     def _save_image(self, image: dict[str, Any], data: bytes, content_type: str) -> None:
         digest = hashlib.sha256(data).hexdigest()
         extension = _guess_extension(content_type, str(image["url"]))
-        self.images_dir.mkdir(parents=True, exist_ok=True)
         path = self.images_dir / f"{digest}{extension}"
         if not path.exists():
+            stop_reason = self._image_stop_reason(extra_bytes=len(data))
+            if stop_reason is not None:
+                raise _ImageStorageLimitError(stop_reason)
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            pre_stamp = _dir_stamp(self.images_dir)
+            marker = _read_harden_marker(self.data_dir)
+            marker_was_clean = _marker_matches(marker, pre_stamp)
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(dir=self.images_dir, delete=False) as output:
@@ -523,10 +1229,20 @@ class Collector:
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
+                os.chmod(temporary, 0o600)
                 temporary.replace(path)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
+            post_stamp = _dir_stamp(self.images_dir)
+            with self._storage_lock:
+                if pre_stamp is not None and self._images_dir_stamp == pre_stamp:
+                    self._images_bytes += len(data)
+                    self._images_dir_stamp = post_stamp
+                else:
+                    self._images_dir_stamp = None
+            if marker_was_clean and post_stamp is not None:
+                _write_harden_marker(self.data_dir, post_stamp, has_subdirs=False)
         image["hash"] = digest
         image["content_type"] = content_type
 
@@ -580,7 +1296,7 @@ class Collector:
 
         record = {
             "ts": now_iso(),
-            "url": canonical_url(str(payload.get("url") or "")),
+            "url": canonical_url(str(payload.get("url") or ""), allow_search_query=False),
             "site": str(payload.get("site") or "")[:200],
             "source": str(payload.get("source") or "other")[:40],
             "total": total,
@@ -589,6 +1305,8 @@ class Collector:
             "selectors": selectors,
             "build_hash": str(payload.get("buildHash") or "")[:40],
         }
+        line_size = len((json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        self._check_ingest_capacity(extra_bytes=line_size)
         _append_jsonl(self.inventory_path, record, self.lock)
         return record
 
@@ -611,7 +1329,6 @@ class Collector:
                 "removed",
                 "search_term",
                 "comment",
-                "gaps",
             )
             event = {}
             for key in EVENT_KEYS:
@@ -643,7 +1360,7 @@ class Collector:
             if payload.get(key):
                 event[key] = payload[key]
         for key in ("route", "status", "sampling", "collector", "dwell_seconds",
-                    "surface", "removed", "search_term", "comment", "gaps"):
+                    "surface", "removed", "search_term", "comment"):
             if key in payload:
                 event[key] = payload.get(key)
         return event
@@ -671,44 +1388,67 @@ class Collector:
             raise ValueError("image content does not match its type")
         return data, content_type
 
+    def _read_indexed_spans(self, spans: list[tuple[int, int]]) -> list[dict[str, Any]]:
+        if not spans or not self.events_path.exists():
+            return []
+        results: list[dict[str, Any]] = []
+        with self.events_path.open("rb") as fh:
+            for pos, length in spans:
+                fh.seek(pos)
+                raw = fh.read(length)
+                record = _decode_jsonl_record(raw.decode("utf-8", "replace"))
+                if record is not None:
+                    results.append(record)
+        return results
+
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        return _read_last_jsonl(self.events_path, max(1, min(limit, 500)))
+        limit = max(1, min(limit, 500))
+        with self.lock:
+            self._sync_events_index_locked()
+            spans = [
+                (pos, length)
+                for pos, length, is_valid, _ in self._event_index[-limit:]
+                if is_valid
+            ]
+        return self._read_indexed_spans(spans)
 
     def events_page(
         self, limit: int, offset: int, since: datetime | None, until: datetime | None
     ) -> tuple[list[dict[str, Any]], int]:
         ranged = since is not None or until is not None
         limit = max(1, min(limit, 10_000 if ranged else 500))
-        if not self.events_path.exists():
-            return [], 0
-
-        with self.events_path.open("r", encoding="utf-8") as fh:
-            records = [_decode_jsonl_record(line) for line in fh]
-
-        if ranged:
-            matched = []
-            for event in records:
-                if event is None:
-                    continue
-                try:
-                    created_at = _event_datetime(event.get("created_at"))
-                except ValueError:
-                    continue
-                if (since is None or since <= created_at) and (until is None or created_at < until):
-                    matched.append(event)
-            records = matched
-
-        # Without a range, retain the original tail slice even if a line is invalid.
-        total = sum(record is not None for record in records)
-        end = max(0, len(records) - offset)
-        page = records[max(0, end - limit):end]
-        return [record for record in page if record is not None], total
+        with self.lock:
+            self._sync_events_index_locked()
+            if not self._event_index:
+                return [], 0
+            if ranged:
+                matched = [
+                    (pos, length)
+                    for pos, length, is_valid, created_at in self._event_index
+                    if is_valid
+                    and created_at is not None
+                    and (since is None or since <= created_at)
+                    and (until is None or created_at < until)
+                ]
+                total = len(matched)
+                end = max(0, total - offset)
+                selected = matched[max(0, end - limit):end]
+            else:
+                # Without a range, retain the original tail slice even if a line is invalid.
+                total = self._valid_count
+                end = max(0, len(self._event_index) - offset)
+                page_entries = self._event_index[max(0, end - limit):end]
+                selected = [
+                    (pos, length)
+                    for pos, length, is_valid, _ in page_entries
+                    if is_valid
+                ]
+        return self._read_indexed_spans(selected), total
 
     def events_count(self) -> int:
-        if not self.events_path.exists():
-            return 0
-        with self.events_path.open("r", encoding="utf-8") as fh:
-            return sum(1 for line in fh if line.strip())
+        with self.lock:
+            self._sync_events_index_locked()
+            return self._non_blank_count
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -716,6 +1456,8 @@ class Collector:
             "version": VERSION,
             "uptime_sec": int(time.time() - self.started_at),
             "events_count": self.events_count(),
+            "disk": self._disk_status(),
+            "storage": self.storage_status(),
             "recent": [public_event(event) for event in self.recent(10)],
             **self.gaps.diagnostics(),
         }
@@ -829,6 +1571,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
+            except StorageLimitError as exc:
+                self._json(
+                    HTTPStatus.INSUFFICIENT_STORAGE,
+                    {"ok": False, "error": exc.code, "reason": exc.reason},
+                )
+                return
             except Exception as exc:
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return
@@ -839,6 +1587,12 @@ class Handler(BaseHTTPRequestHandler):
             event = self.collector.handle_event(payload, self.client_address[0])
         except ValueError as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except StorageLimitError as exc:
+            self._json(
+                HTTPStatus.INSUFFICIENT_STORAGE,
+                {"ok": False, "error": exc.code, "reason": exc.reason},
+            )
             return
         except Exception as exc:
             self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
@@ -909,35 +1663,41 @@ def load_or_create_token(path: Path) -> str:
     return token
 
 
-def _harden_permissions(data_dir: Path, token_path: Path) -> None:
+def _harden_permissions(data_dir: Path, token_path: Path, *, force: bool = False) -> None:
     targets = [
         (data_dir, 0o700),
         (data_dir / "images", 0o700),
         (token_path, 0o600),
         (data_dir / "events.jsonl", 0o600),
+        (data_dir / SEEN_IDS_FILENAME, 0o600),
+        (data_dir / HARDEN_MARKER_FILENAME, 0o600),
         (data_dir / "inventory.jsonl", 0o600),
         (data_dir / "gaps", 0o700),
         (data_dir / "gaps" / "records.jsonl", 0o600),
     ]
     for path, mode in targets:
-        try:
-            if path.exists():
-                os.chmod(path, mode)
-        except OSError:
-            pass
+        _chmod_if_needed(path, mode)
+
     images_dir = data_dir / "images"
-    if images_dir.exists():
-        for root, dirs, files in os.walk(images_dir):
-            for name in dirs:
-                try:
-                    os.chmod(Path(root) / name, 0o700)
-                except OSError:
-                    pass
-            for name in files:
-                try:
-                    os.chmod(Path(root) / name, 0o600)
-                except OSError:
-                    pass
+    stamp = _dir_stamp(images_dir)
+    if stamp is None:
+        return
+    if not force:
+        marker = _read_harden_marker(data_dir)
+        if _marker_matches(marker, stamp):
+            return
+
+    has_subdirs = False
+    for root, dirs, files in os.walk(images_dir):
+        if dirs:
+            has_subdirs = True
+        for name in dirs:
+            _chmod_if_needed(Path(root) / name, 0o700)
+        for name in files:
+            _chmod_if_needed(Path(root) / name, 0o600)
+    final_stamp = _dir_stamp(images_dir)
+    if final_stamp is not None:
+        _write_harden_marker(data_dir, final_stamp, has_subdirs=has_subdirs)
 
 
 def main() -> None:
@@ -952,6 +1712,7 @@ def main() -> None:
     download_mode.add_argument("--no-download", action="store_true", help="取得元へ画像を要求しない（既定）")
     download_mode.add_argument("--download", action="store_true", help="従来どおり保存・いいね等の画像を取得元へ要求する")
     download_mode.add_argument("--download-all", action="store_true", help="click/open も含めて取得元へ画像を要求する")
+    parser.add_argument("--harden-permissions", action="store_true", help="起動時に images/ 配下の権限を強制再検査する")
     parser.add_argument("--show-token", action="store_true", help="後方互換。値は表示しない")
     args = parser.parse_args()
 
@@ -962,7 +1723,7 @@ def main() -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     token_path = Path(args.token_file).expanduser() if args.token_file else data_dir / "token"
     token = load_or_create_token(token_path)
-    _harden_permissions(data_dir, token_path)
+    _harden_permissions(data_dir, token_path, force=args.harden_permissions)
     collector = Collector(
         data_dir,
         token,

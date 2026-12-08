@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix='noah-firefox-') as folder:
                     time.sleep(.1)
                 else:
                     raise AssertionError('Collector connection test failed')
-                command('POST','/element/' + element('#enabled') + '/click',{})
+                assert command('GET', '/element/' + element('#enabled') + '/selected') is True
                 command('POST','/element/' + element('#save') + '/click',{})
                 time.sleep(.4)
                 if CHECK_GAPS:

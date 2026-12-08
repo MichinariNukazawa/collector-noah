@@ -193,6 +193,46 @@ const MELON_LIST_HTML = `<!doctype html>
   <a id="titlelink" href="https://www.melonbooks.co.jp/detail/detail.php?product_id=999" onclick="return false">商品名</a>
 </main>`;
 
+const X_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<form>
+  <input id="xSearchInput" type="search" name="q" value="FORM_SECRET_X">
+  <textarea id="xSearchNotes">TEXTAREA_SECRET_X</textarea>
+</form>
+<article id="searchImgCard">
+  <img id="xSearchImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/SEARCHX1?format=jpg&token=IMG_SECRET_X#IMG_FRAG_X" alt="検索画像" width="400" height="400">
+</article>
+<article data-testid="tweet" id="searchPost">
+  <a href="https://alice:pw123@x.com/someone/status/444?s=20&token=LINK_SECRET_X#LINK_FRAG_X"><time>1分</time></a>
+  <img id="xSearchPostImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/SEARCHX2?format=jpg&token=IMG_SECRET_X2#IMG_FRAG_X2" alt="投稿画像" width="400" height="400">
+  <button data-testid="like" id="xSearchLike" aria-label="いいね" aria-pressed="false">1</button>
+</article>`;
+
+const PIXIV_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main>
+  <form>
+    <input id="pixivSearchInput" type="search" name="word" value="FORM_SECRET_PIXIV">
+  </form>
+  <img id="pixivSearchImg" crossorigin="anonymous" src="https://i.pximg.net/img/search-pixiv.jpg?token=PIMG_SECRET#PIMG_FRAG" alt="検索結果" width="400" height="400">
+</main>`;
+
+const DANBOORU_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main>
+  <form>
+    <input id="danbooruSearchInput" type="text" name="tags" value="FORM_SECRET_DANBOORU">
+  </form>
+  <img id="danbooruSearchImg" crossorigin="anonymous" src="https://cdn.donmai.us/sample/search-db.jpg?token=DBIMG_SECRET#DBIMG_FRAG" alt="検索結果" width="400" height="400">
+</main>`;
+
+const DANBOORU_DETAIL_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main id="post-view">
+  <img id="image" crossorigin="anonymous" src="https://cdn.donmai.us/sample/detail-db.jpg?token=DBDETAIL_IMG_SECRET" alt="投稿" width="400" height="400">
+  <button id="fav-button" type="button">Favorite</button>
+</main>`;
+
 // --- モック受信アプリ（127.0.0.1:8765） ---
 const received = [];
 const inventories = [];
@@ -285,7 +325,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 await new Promise((resolve) => server.listen(8765, "127.0.0.2", resolve));
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-e2e-"));
-const context = await chromium.launchPersistentContext(profile, {
+let context = await chromium.launchPersistentContext(profile, {
   headless: true,
   executablePath: chromiumPath,
   viewport: { width: 1280, height: 1200 },
@@ -321,25 +361,29 @@ let xHtml = X_HTML;
 try {
   worker = context.serviceWorkers()[0];
   if (!worker) worker = await context.waitForEvent("serviceworker", { timeout: 15000 });
+  const initialExtId = new URL(worker.url()).host;
 
-  await worker.evaluate(() => chrome.storage.local.clear());
-  await setStorage({
-    enabled: true,
-    token: "test-token",
-    endpoint: "http://127.0.0.2:8765",
-    inventory: false,
-    sampling: false,
-    sites: { x: true, pixiv: true, danbooru: true, dmm: true, dlsite: true, melonbooks: true },
+  await context.route("https://x.com/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = /^\/search(?:\/|$)/.test(pathname) ? X_SEARCH_HTML : xHtml;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
   });
-
-  await context.route("https://x.com/**", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: xHtml }),
-  );
-  await context.route("https://www.pixiv.net/**", (route) =>
+  await context.route("https://www.pixiv.net/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = pathname === "/search.php" ? PIXIV_SEARCH_HTML : PIXIV_HTML;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+  });
+  await context.route("https://danbooru.donmai.us/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = /^\/posts\/\d+/.test(pathname) ? DANBOORU_DETAIL_HTML : DANBOORU_SEARCH_HTML;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+  });
+  await context.route("https://cdn.donmai.us/**", (route) =>
     route.fulfill({
       status: 200,
-      contentType: "text/html; charset=utf-8",
-      body: PIXIV_HTML,
+      contentType: "image/png",
+      headers: { "Access-Control-Allow-Origin": "*" },
+      body: PNG,
     }),
   );
   await context.route("https://pbs.twimg.com/**", (route) =>
@@ -378,6 +422,116 @@ try {
   await context.route("https://pics.dmm.co.jp/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/png", body: PNG }),
   );
+
+  // --- 新規プロファイル初期状態（既定ON・Token未設定の間はローカルキュー保持） ---
+  const initStatus = await worker.evaluate(() => getStatus());
+  check("初期状態: enabled は既定 true", initStatus.enabled === true, JSON.stringify(initStatus));
+  check("初期状態: tokenSet は false", initStatus.tokenSet === false, JSON.stringify(initStatus));
+  check("初期状態: sampling は既定 false", initStatus.sampling === false, JSON.stringify(initStatus));
+  const initSettings = await worker.evaluate(() => getSettings());
+  check("初期状態: inventory は既定 false", initSettings.inventory === false, JSON.stringify(initSettings));
+  check("初期状態: Token未設定バッジは !", (await badge()) === "!", await badge());
+
+  const initOptions = await context.newPage();
+  await initOptions.goto(`chrome-extension://${initialExtId}/options.html`);
+  await initOptions.waitForSelector("#enabled", { timeout: 10000 });
+  check("初期設定画面: 収集を有効にする が既定チェック済み", await initOptions.isChecked("#enabled"));
+  check("初期設定画面: 閲覧サンプルは既定OFF", !(await initOptions.isChecked("#sampling")));
+  check("初期設定画面: 棚卸しは既定OFF", !(await initOptions.isChecked("#inventory")));
+  await initOptions.fill("#endpoint", "http://127.0.0.2:8765");
+  await initOptions.click("#save");
+  await sleep(300);
+  const saveWithoutTokenMsg = String(await initOptions.textContent("#status")).trim();
+  check(
+    "初期設定画面: Token未設定でも有効のまま保存できる",
+    saveWithoutTokenMsg.startsWith("保存しました。"),
+    saveWithoutTokenMsg,
+  );
+  await initOptions.close();
+
+  const initPopup = await context.newPage();
+  await initPopup.goto(`chrome-extension://${initialExtId}/popup.html`);
+  await initPopup.waitForSelector("#state", { timeout: 10000 });
+  check("初期ポップアップ: 状態は Token未設定", String(await initPopup.textContent("#state")).trim() === "Token未設定", String(await initPopup.textContent("#state")));
+  check("初期ポップアップ: ボタンは 一時停止", String(await initPopup.textContent("#pause")).trim() === "一時停止", String(await initPopup.textContent("#pause")));
+  await initPopup.close();
+
+  clearReceived();
+  const freshX = await context.newPage();
+  await freshX.goto("https://x.com/home?fresh=1");
+  await freshX.waitForSelector("#like1", { timeout: 10000 });
+  await sleep(300);
+  await freshX.click("#like1");
+  await sleep(600);
+  check("Token未設定: 送信しない", received.length === 0, JSON.stringify(received));
+  const queuedBeforeToken = await pending();
+  check(
+    "Token未設定: ローカルキューに保持する",
+    queuedBeforeToken.length === 1 && queuedBeforeToken[0].action === "like",
+    JSON.stringify(queuedBeforeToken),
+  );
+
+  // 手動の一時停止は Token 未設定の初期状態からでも機能し、Token 設定で自動解除されない
+  const pausePopup = await context.newPage();
+  await pausePopup.goto(`chrome-extension://${initialExtId}/popup.html`);
+  await pausePopup.waitForSelector("#pause", { timeout: 10000 });
+  await pausePopup.click("#pause");
+  await sleep(300);
+  check("初期状態からの一時停止: 状態は 停止中", String(await pausePopup.textContent("#state")).trim() === "停止中", String(await pausePopup.textContent("#state")));
+  check("初期状態からの一時停止: バッジは –", (await badge()) === "–", await badge());
+  await pausePopup.close();
+
+  await freshX.click("#like2");
+  await sleep(400);
+  check("一時停止中: 新規イベントをキューに入れない", (await pending()).length === 1, JSON.stringify(await pending()));
+
+  await setStorage({ token: "test-token" });
+  await sleep(600);
+  check("一時停止中: Token設定しても自動再送しない", received.length === 0 && (await pending()).length === 1, JSON.stringify({ received: received.length, pending: (await pending()).length }));
+  check("一時停止中: Token設定しても停止を維持", (await worker.evaluate(() => getStatus())).enabled === false);
+
+  // サイトOFFは Token 設定と再開後も維持され、該当サイトのキューは送られない
+  await setStorage({ enabled: true, sites: { x: false, pixiv: true, danbooru: true, dmm: true, dlsite: true, melonbooks: true } });
+  await sleep(600);
+  check("サイトOFF: 再開してもOFFサイトの未送信は送らない", received.length === 0 && (await pending()).length === 1, JSON.stringify({ received: received.length, pending: await pending() }));
+
+  // Token未設定でキューに溜めた後、設定画面でTokenを保存すると自動再送される
+  await setStorage({
+    enabled: true,
+    token: "",
+    endpoint: "http://127.0.0.2:8765",
+    pending: [],
+    queueFull: false,
+    sites: { x: true, pixiv: true, danbooru: true, dmm: true, dlsite: true, melonbooks: true },
+  });
+  await sleep(300);
+  clearReceived();
+  await freshX.click("#save1");
+  await sleep(600);
+  check("Token未設定(再確認): 送信せずキュー保持", received.length === 0 && (await pending()).length === 1, JSON.stringify({ received: received.length, pending: await pending() }));
+
+  const tokenOptions = await context.newPage();
+  await tokenOptions.goto(`chrome-extension://${initialExtId}/options.html`);
+  await tokenOptions.waitForSelector("#token", { timeout: 10000 });
+  await tokenOptions.fill("#token", "test-token");
+  await tokenOptions.click("#save");
+  await sleep(800);
+  await tokenOptions.close();
+  check("Token設定後: キュー保持分が自動再送される", received.length === 1 && received[0].action === "save", JSON.stringify(received));
+  check("Token設定後: 自動再送で未送信が空になる", (await pending()).length === 0, JSON.stringify(await pending()));
+  await freshX.close();
+
+  // 通常テスト用にストレージを初期化
+  clearReceived();
+  await worker.evaluate(() => chrome.storage.local.clear());
+  await setStorage({
+    enabled: true,
+    token: "test-token",
+    endpoint: "http://127.0.0.2:8765",
+    inventory: false,
+    sampling: false,
+    sites: { x: true, pixiv: true, danbooru: true, dmm: true, dlsite: true, melonbooks: true },
+  });
 
   // --- ポップアップ: 未受信の区別 ---
   const earlyPopup = await context.newPage();
@@ -751,6 +905,234 @@ try {
   check("DMM: item.id は cid", received[0]?.item?.id === "d_123", String(received[0]?.item?.id));
   await dmmPage.close();
 
+  // --- FR-24 第1段: 検索結果ページ（X / Pixiv / Danbooru）とプライバシー回帰 ---
+  clearReceived();
+  const xSearchPage = await context.newPage();
+  await xSearchPage.goto("https://x.com/search?q=blue+sky&src=typed_query&token=X_QUERY_SECRET#X_FRAG_SECRET");
+  await xSearchPage.waitForSelector("#xSearchImg", { timeout: 10000 });
+  await xSearchPage.fill("#xSearchInput", "FORM_TYPED_SECRET_X");
+  await xSearchPage.fill("#xSearchNotes", "TEXTAREA_TYPED_SECRET_X");
+  await xSearchPage.click("#xSearchImg");
+  await sleep(600);
+  check("X検索: 画像クリックを受信", received.length === 1, JSON.stringify(received));
+  check("X検索: search_term を取得", received[0]?.search_term === "blue sky", String(received[0]?.search_term));
+  check("X検索: surface は search", received[0]?.surface === "search", String(received[0]?.surface));
+  check(
+    "X検索: item.url は q パラメータのみ保持",
+    received[0]?.item?.url === "https://x.com/search?q=blue+sky",
+    String(received[0]?.item?.url),
+  );
+  check(
+    "X検索: 画像URLのクエリ・フラグメントを除去",
+    received[0]?.images?.[0]?.url === "https://pbs.twimg.com/media/SEARCHX1",
+    String(received[0]?.images?.[0]?.url),
+  );
+  const xSearchImgDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(X検索): 非検索クエリ・フラグメント・フォーム入力値を送らない",
+    ![
+      "typed_query",
+      "X_QUERY_SECRET",
+      "X_FRAG_SECRET",
+      "IMG_SECRET_X",
+      "IMG_FRAG_X",
+      "FORM_SECRET_X",
+      "FORM_TYPED_SECRET_X",
+      "TEXTAREA_SECRET_X",
+      "TEXTAREA_TYPED_SECRET_X",
+    ].some((secret) => xSearchImgDump.includes(secret)),
+    xSearchImgDump,
+  );
+
+  clearReceived();
+  await xSearchPage.click("#xSearchLike");
+  await sleep(600);
+  check("X検索: 投稿いいねでも search_term を付与", received[0]?.search_term === "blue sky", JSON.stringify(received));
+  check(
+    "プライバシー回帰(X検索): リンクURLの資格情報・非検索クエリ・フラグメントを除去",
+    received[0]?.item?.url === "https://x.com/someone/status/444",
+    String(received[0]?.item?.url),
+  );
+  const xSearchLikeDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(X検索): 投稿操作で資格情報・秘密クエリ・フォーム値を送らない",
+    ![
+      "alice",
+      "pw123",
+      "LINK_SECRET_X",
+      "LINK_FRAG_X",
+      "IMG_SECRET_X2",
+      "IMG_FRAG_X2",
+      "FORM_TYPED_SECRET_X",
+      "TEXTAREA_TYPED_SECRET_X",
+    ].some((secret) => xSearchLikeDump.includes(secret)),
+    xSearchLikeDump,
+  );
+
+  // X検索ページの診断と棚卸しには検索語・フォーム値を出さない
+  const xSearchDiag = await worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find((t) => String(t.url || "").includes("x.com/search"));
+    if (!tab) return null;
+    return chrome.tabs.sendMessage(tab.id, { type: "diagnose" });
+  });
+  const xSearchDiagDump = JSON.stringify(xSearchDiag || {});
+  check(
+    "プライバシー回帰(X検索): 診断に検索語・非検索クエリ・フォーム値を出さない",
+    Boolean(xSearchDiag) &&
+      xSearchDiag.page?.url === "https://x.com/search" &&
+      !["blue sky", "blue+sky", "X_QUERY_SECRET", "FORM_SECRET_X", "FORM_TYPED_SECRET_X", "TEXTAREA_TYPED_SECRET_X"]
+        .some((secret) => xSearchDiagDump.includes(secret)),
+    xSearchDiagDump.slice(0, 400),
+  );
+
+  // 200字上限・空白正規化
+  clearReceived();
+  const longQuery = encodeURIComponent(`  ${"あ".repeat(120)}   ${"い".repeat(120)}  `);
+  await xSearchPage.goto(`https://x.com/search?q=${longQuery}&token=LONG_Q_SECRET`);
+  await xSearchPage.waitForSelector("#xSearchImg", { timeout: 10000 });
+  await xSearchPage.click("#xSearchImg");
+  await sleep(600);
+  const expectedLongTerm = `${"あ".repeat(120)} ${"い".repeat(79)}`;
+  check(
+    "X検索: 200字上限と空白正規化",
+    received[0]?.search_term === expectedLongTerm && received[0]?.search_term?.length === 200,
+    JSON.stringify({ len: received[0]?.search_term?.length, eq: received[0]?.search_term === expectedLongTerm }),
+  );
+  check(
+    "X検索: 長文検索URLでも非検索クエリを除去し q を200字に正規化",
+    !JSON.stringify(received).includes("LONG_Q_SECRET") &&
+      new URL(received[0]?.item?.url || "https://invalid").searchParams.get("q") === expectedLongTerm,
+    String(received[0]?.item?.url),
+  );
+  await xSearchPage.close();
+
+  // Pixiv 検索結果ページ（/search.php?word=...）
+  clearReceived();
+  const pixivSearchPage = await context.newPage();
+  await pixivSearchPage.goto("https://www.pixiv.net/search.php?word=%E9%A2%A8%E6%99%AF+%E7%A9%BA&s_mode=s_tag&token=PIXIV_Q_SECRET#PIXIV_FRAG");
+  await pixivSearchPage.waitForSelector("#pixivSearchImg", { timeout: 10000 });
+  await pixivSearchPage.fill("#pixivSearchInput", "FORM_TYPED_PIXIV");
+  await pixivSearchPage.click("#pixivSearchImg");
+  await sleep(600);
+  check("Pixiv検索: search_term を取得", received[0]?.search_term === "風景 空", JSON.stringify(received));
+  check(
+    "Pixiv検索: item.url は word パラメータのみ保持",
+    received[0]?.item?.url === "https://www.pixiv.net/search.php?word=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+    String(received[0]?.item?.url),
+  );
+  const pixivSearchDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(Pixiv検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["s_mode", "PIXIV_Q_SECRET", "PIXIV_FRAG", "PIMG_SECRET", "PIMG_FRAG", "FORM_SECRET_PIXIV", "FORM_TYPED_PIXIV"]
+      .some((secret) => pixivSearchDump.includes(secret)),
+    pixivSearchDump,
+  );
+  await pixivSearchPage.close();
+
+  // Danbooru 検索結果ページ（/posts?tags=...）と詳細ページ（/posts/12345?tags=...）
+  clearReceived();
+  const dbSearchPage = await context.newPage();
+  await dbSearchPage.goto("https://danbooru.donmai.us/posts?tags=1girl+blue_sky&page=2&api_key=DB_KEY_SECRET#DB_FRAG");
+  await dbSearchPage.waitForSelector("#danbooruSearchImg", { timeout: 10000 });
+  await dbSearchPage.fill("#danbooruSearchInput", "FORM_TYPED_DANBOORU");
+  await dbSearchPage.click("#danbooruSearchImg");
+  await sleep(600);
+  check("Danbooru検索: search_term を取得", received[0]?.search_term === "1girl blue_sky", JSON.stringify(received));
+  check(
+    "Danbooru検索: item.url は tags パラメータのみ保持",
+    received[0]?.item?.url === "https://danbooru.donmai.us/posts?tags=1girl+blue_sky",
+    String(received[0]?.item?.url),
+  );
+  const dbSearchDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(Danbooru検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["page=2", "api_key", "DB_KEY_SECRET", "DB_FRAG", "DBIMG_SECRET", "DBIMG_FRAG", "FORM_SECRET_DANBOORU", "FORM_TYPED_DANBOORU"]
+      .some((secret) => dbSearchDump.includes(secret)),
+    dbSearchDump,
+  );
+
+  // Danbooru 詳細ページでは tags パラメータを収集・保持しない
+  clearReceived();
+  await dbSearchPage.goto("https://danbooru.donmai.us/posts/12345?tags=NOT_SEARCH_DETAIL&api_key=DB_DETAIL_SECRET");
+  await dbSearchPage.waitForSelector("#image", { timeout: 10000 });
+  await dbSearchPage.click("#image");
+  await sleep(600);
+  check(
+    "プライバシー回帰(Danbooru詳細): 非検索パスでは search_term を送らずクエリも除去",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      received[0]?.item?.url === "https://danbooru.donmai.us/posts/12345" &&
+      !JSON.stringify(received).includes("NOT_SEARCH_DETAIL") &&
+      !JSON.stringify(received).includes("DB_DETAIL_SECRET"),
+    JSON.stringify(received),
+  );
+  await dbSearchPage.close();
+
+  // 非検索ページ（X /home?q=...）および第2段対象外（DMM /search/?searchstr=...）では収集・保持しない
+  clearReceived();
+  const nonSearchX = await context.newPage();
+  await nonSearchX.goto("https://x.com/home?q=HOME_NOT_SEARCH&token=HOME_Q_SECRET#HOME_FRAG");
+  await nonSearchX.waitForSelector("#like1", { timeout: 10000 });
+  await nonSearchX.click("#like1");
+  await sleep(600);
+  check(
+    "プライバシー回帰(非検索ページ): X /home の q・非検索クエリを送らない",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      !["HOME_NOT_SEARCH", "HOME_Q_SECRET", "HOME_FRAG"].some((s) => JSON.stringify(received).includes(s)),
+    JSON.stringify(received),
+  );
+  await nonSearchX.close();
+
+  clearReceived();
+  const dmmSearchPage = await context.newPage();
+  await dmmSearchPage.goto("https://www.dmm.co.jp/search/?searchstr=DMM_PHASE2_ONLY&token=DMM_Q_SECRET");
+  await dmmSearchPage.waitForSelector("#dmmfav", { timeout: 10000 });
+  await dmmSearchPage.click("#dmmfav");
+  await sleep(600);
+  check(
+    "プライバシー回帰(対象外サイト): DMM 検索クエリは第1段で送らない",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      !["DMM_PHASE2_ONLY", "DMM_Q_SECRET"].some((s) => JSON.stringify(received).includes(s)),
+    JSON.stringify(received),
+  );
+  await dmmSearchPage.close();
+
+  // background 直接経路での資格情報・非検索クエリ・フラグメント除去回帰
+  clearReceived();
+  await worker.evaluate(async () => {
+    await postEvent({
+      action: "click",
+      source: "x",
+      item: {
+        type: "image",
+        id: null,
+        url: "https://userA:secretPw@x.com/search?q=cat&auth=CRED_Q_SECRET#CRED_FRAG",
+        title: "",
+      },
+      images: [
+        {
+          url: "https://userB:imgPw@pbs.twimg.com/media/CREDIMG?format=jpg&token=CRED_IMG_SECRET#CRED_IMG_FRAG",
+        },
+      ],
+      metadata: { via: "context_menu" },
+    });
+  });
+  await sleep(500);
+  const credDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(資格情報): background が item/image URL から資格情報・非検索クエリ・フラグメントを除去",
+    received.length === 1 &&
+      received[0]?.search_term === "cat" &&
+      received[0]?.item?.url === "https://x.com/search?q=cat" &&
+      received[0]?.images?.[0]?.url === "https://pbs.twimg.com/media/CREDIMG" &&
+      !["userA", "secretPw", "userB", "imgPw", "CRED_Q_SECRET", "CRED_FRAG", "CRED_IMG_SECRET", "CRED_IMG_FRAG"]
+        .some((secret) => credDump.includes(secret)),
+    credDump,
+  );
+
   // --- 棚卸し（本文を送らない） ---
   await setStorage({ inventory: true });
   await page.reload();
@@ -1120,6 +1502,26 @@ try {
     `copied=${full.length} chars`,
   );
   await reportPage.close();
+
+  // --- 再起動後も手動停止・サイトOFFを維持する ---
+  await setStorage({
+    enabled: false,
+    sites: { x: false, pixiv: true, danbooru: true, dmm: true, dlsite: true, melonbooks: true },
+  });
+  await sleep(300);
+  await context.close();
+  context = await chromium.launchPersistentContext(profile, {
+    headless: true,
+    executablePath: chromiumPath,
+    viewport: { width: 1280, height: 1200 },
+    args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`],
+  });
+  worker = context.serviceWorkers()[0];
+  if (!worker) worker = await context.waitForEvent("serviceworker", { timeout: 15000 });
+  const afterRestart = await worker.evaluate(() => getStatus());
+  check("再起動後: 手動停止を維持", afterRestart.enabled === false, JSON.stringify(afterRestart));
+  check("再起動後: サイトOFFを維持", afterRestart.sites?.x === false, JSON.stringify(afterRestart.sites));
+  check("再起動後: 停止バッジ – を維持", (await badge()) === "–", await badge());
 } finally {
   await context.close();
   fs.rmSync(profile, { recursive: true, force: true });

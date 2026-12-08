@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import os
+import socket
 import stat
 import subprocess
 import sys
@@ -9,8 +12,9 @@ import unittest
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
-from collector.server import Collector, Handler, _harden_permissions
+from collector.server import Collector, Handler, HARDEN_MARKER_FILENAME, SEEN_IDS_FILENAME, _harden_permissions
 
 
 def _event() -> dict:
@@ -33,6 +37,16 @@ def _event() -> dict:
 
 class CollectorPrivacyTest(unittest.TestCase):
     def setUp(self) -> None:
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_addrinfo(host, port, *args, **kwargs):
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return real_getaddrinfo(host, port, *args, **kwargs)
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port or 0))]
+
+        patcher = patch("collector.server.socket.getaddrinfo", fake_addrinfo)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.collector = Collector(Path(self.tmp.name), "token", download=True)
         self.collector._fetch_image = lambda url, referer: (
@@ -73,8 +87,109 @@ class CollectorPrivacyTest(unittest.TestCase):
         path = images / "old.png"
         path.write_bytes(b"\x89PNG\r\n\x1a\n")
         path.chmod(0o664)
+        seen_ids = Path(self.tmp.name) / SEEN_IDS_FILENAME
+        seen_ids.write_text("id-1\n", encoding="utf-8")
+        seen_ids.chmod(0o644)
+
         _harden_permissions(Path(self.tmp.name), Path(self.tmp.name) / "token")
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(seen_ids.stat().st_mode), 0o600)
+        marker = Path(self.tmp.name) / HARDEN_MARKER_FILENAME
+        self.assertTrue(marker.exists())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+
+        # Second run with unchanged images/ must skip os.walk completely
+        with patch("collector.server.os.walk", side_effect=AssertionError("unexpected full walk")):
+            _harden_permissions(Path(self.tmp.name), Path(self.tmp.name) / "token")
+
+        # Adding a new unhardened image triggers differential hardening
+        new_path = images / "new.png"
+        new_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        new_path.chmod(0o644)
+        st = images.stat()
+        os.utime(images, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        _harden_permissions(Path(self.tmp.name), Path(self.tmp.name) / "token")
+        self.assertEqual(stat.S_IMODE(new_path.stat().st_mode), 0o600)
+
+        # force=True hardens in-place mode changes even when images/ dir mtime is unchanged
+        path.chmod(0o644)
+        _harden_permissions(Path(self.tmp.name), Path(self.tmp.name) / "token", force=True)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_dns_ssrf_hostname_resolving_to_loopback_is_rejected(self) -> None:
+        def fake_addrinfo(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port or 0))]
+
+        event = _event()
+        event["item"]["url"] = "https://127.0.0.1.nip.io/post/1"
+        with patch("collector.server.socket.getaddrinfo", fake_addrinfo):
+            with self.assertRaises(ValueError):
+                self.collector.handle_event(event, "127.0.0.1")
+
+    def test_search_term_excluded_from_diagnostics_and_inventory(self) -> None:
+        event = {
+            "schema": 3,
+            "id": "priv-search-1",
+            "source": "x",
+            "action": "click",
+            "item": {
+                "type": "image",
+                "id": None,
+                "url": "https://alice:pw@x.com/search?q=SECRET_SEARCH_TERM&token=SECRET_Q#SECRET_F",
+            },
+            "images": [{"url": "https://bob:pw@pbs.twimg.com/media/AAA?token=IMG_SECRET"}],
+            "search_term": "SECRET_SEARCH_TERM",
+        }
+        stored = self.collector.handle_event(event, "127.0.0.1")
+        self.assertEqual(stored["item"]["url"], "https://x.com/search?q=SECRET_SEARCH_TERM")
+        self.assertEqual(stored["search_term"], "SECRET_SEARCH_TERM")
+        events_raw = self.collector.events_path.read_text(encoding="utf-8")
+        for forbidden in ("alice:pw", "bob:pw", "SECRET_Q", "SECRET_F", "IMG_SECRET"):
+            self.assertNotIn(forbidden, events_raw)
+
+        diag_raw = json.dumps(self.collector.diagnostics(), ensure_ascii=False)
+        self.assertNotIn("SECRET_SEARCH_TERM", diag_raw)
+        self.assertNotIn("SECRET_Q", diag_raw)
+        self.assertNotIn("alice:pw", diag_raw)
+        self.assertEqual(self.collector.diagnostics()["recent"][-1]["item"]["url"], "https://x.com/search")
+
+        inv = self.collector.handle_inventory(
+            {
+                "url": "https://x.com/search?q=SECRET_SEARCH_TERM&token=SECRET_Q",
+                "site": "x.com",
+                "source": "x",
+                "controls": [],
+            },
+            "127.0.0.1",
+        )
+        self.assertEqual(inv["url"], "https://x.com/search")
+        inv_raw = self.collector.inventory_path.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_SEARCH_TERM", inv_raw)
+        self.assertNotIn("SECRET_Q", inv_raw)
+
+    def test_diagnostics_includes_disk_without_leaking_paths_or_token(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.collector = self.collector  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+            conn.request("GET", "/api/diagnostics", headers={"X-Atelier-Token": "token"})
+            response = conn.getresponse()
+            raw = response.read().decode("utf-8")
+            self.assertEqual(response.status, 200)
+            self.assertNotIn(str(self.tmp.name), raw)
+            body = json.loads(raw)
+            self.assertIn("disk", body)
+            self.assertIn("free_mb", body["disk"])
+            self.assertIn("low", body["disk"])
+            self.assertIn("image_low", body["disk"])
+            self.assertIn("storage", body)
+            self.assertIn("max_data_bytes", body["storage"])
+            self.assertIn("max_images_bytes", body["storage"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_non_loopback_host_is_rejected(self) -> None:
         result = subprocess.run(
