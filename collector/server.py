@@ -36,7 +36,7 @@ from typing import Any
 from collector.gaps import MAX_BODY as MAX_GAP_BODY
 from collector.gaps import GapStore, decode_json, valid_submission
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 MAX_BODY = 1_000_000
 MAX_INLINE_IMAGE = 675_000
 IMAGE_DATA_KEYS = ("data", "blob", "base64", "content", "image_data", "data_url")
@@ -216,13 +216,94 @@ def is_safe_url(url: str | None) -> bool:
 
 
 SEARCH_TERM_MAX_LEN = 200
-# FR-24 第1段（x / pixiv / danbooru）の検索結果ページ URL クエリ例外。
+# FR-24 第1段（x / pixiv / danbooru）および第2段（dmm / dlsite / melonbooks）の検索結果ページ URL ルール。
+# 各要素は (site_id, hosts, result_path_patterns, query_param, path_term_patterns)。
 # sites.json の search 設定との一致は tests/test_contracts.py で検証する。
-SEARCH_URL_RULES: tuple[tuple[str, tuple[str, ...], tuple[re.Pattern[str], ...], str], ...] = (
-    ("x", ("x.com", "twitter.com"), (re.compile(r"^/search(?:/|$)"),), "q"),
-    ("pixiv", ("pixiv.net",), (re.compile(r"^/search\.php$"),), "word"),
-    ("danbooru", ("danbooru.donmai.us",), (re.compile(r"^/posts/?$"),), "tags"),
+SEARCH_URL_RULES: tuple[
+    tuple[
+        str,
+        tuple[str, ...],
+        tuple[re.Pattern[str], ...],
+        str | None,
+        tuple[re.Pattern[str], ...],
+    ],
+    ...,
+] = (
+    ("x", ("x.com", "twitter.com"), (re.compile(r"^/search(?:/|$)"),), "q", ()),
+    ("pixiv", ("pixiv.net",), (re.compile(r"^/search\.php$"),), "word", ()),
+    ("danbooru", ("danbooru.donmai.us",), (re.compile(r"^/posts/?$"),), "tags", ()),
+    (
+        "dmm",
+        ("dmm.co.jp",),
+        (re.compile(r"^/search(?:/|$)"), re.compile(r"/-/search(?:/|$)")),
+        "searchstr",
+        (re.compile(r"(?:^|/-)/search/=/(?:[^/]+/)*searchstr=([^/]+)(?:/|$)"),),
+    ),
+    (
+        "dlsite",
+        ("dlsite.com", "www.dlsite.com"),
+        (re.compile(r"^/[^/]+/fsr(?:/|$)"),),
+        None,
+        (re.compile(r"^/[^/]+/fsr/=/(?:[^/]+/)*keyword/([^/]+)(?:/|$)"),),
+    ),
+    (
+        "melonbooks",
+        ("melonbooks.co.jp",),
+        (re.compile(r"^/search/search\.php$"),),
+        "name",
+        (),
+    ),
 )
+
+# FR-23 の author.id 誤抽出を防ぐ予約パス集合（受信側の最終防御）。
+# sites.json の authorIdExclude との一致は tests/test_contracts.py で検証する。
+RESERVED_AUTHOR_IDS_BY_SOURCE: dict[str, frozenset[str]] = {
+    "x": frozenset(
+        {
+            "home",
+            "i",
+            "search",
+            "explore",
+            "notifications",
+            "messages",
+            "bookmarks",
+            "compose",
+            "settings",
+            "hashtag",
+            "login",
+            "signup",
+            "logout",
+            "intent",
+            "share",
+            "tos",
+            "privacy",
+            "account",
+            "oauth",
+            "sessions",
+            "status",
+            "statuses",
+            "lists",
+            "communities",
+            "who_to_follow",
+            "direct_messages",
+        }
+    ),
+}
+
+
+def _sanitize_item_author(source: str, item: dict[str, Any]) -> None:
+    author = item.get("author")
+    if not isinstance(author, dict):
+        return
+    normalized_source = "x" if source.lower() == "twitter" else source.lower()
+    reserved = RESERVED_AUTHOR_IDS_BY_SOURCE.get(normalized_source)
+    if not reserved:
+        return
+    author_id = author.get("id")
+    if isinstance(author_id, str) and author_id.strip().lower() in reserved:
+        author.pop("id", None)
+    if not author.get("name") and author.get("id") in (None, ""):
+        item.pop("author", None)
 
 
 def _host_matches(host: str, domain: str) -> bool:
@@ -233,30 +314,63 @@ def _normalize_search_term(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()[:SEARCH_TERM_MAX_LEN]
 
 
-def _extract_allowed_search_query(host: str, path: str, query: str) -> str:
-    if not query:
-        return ""
-    for _site_id, hosts, patterns, param in SEARCH_URL_RULES:
+def _match_search_rule(
+    host: str, path: str
+) -> tuple[str | None, tuple[re.Pattern[str], ...]] | None:
+    for _site_id, hosts, patterns, param, path_patterns in SEARCH_URL_RULES:
         if not any(_host_matches(host, domain) for domain in hosts):
             continue
         if not any(pattern.search(path) for pattern in patterns):
             continue
-        params = urllib.parse.parse_qs(query, keep_blank_values=False)
-        values = params.get(param)
-        if not values:
-            return ""
-        term = _normalize_search_term(values[0])
-        if not term:
-            return ""
-        return urllib.parse.urlencode([(param, term)])
-    return ""
+        return param, path_patterns
+    return None
+
+
+def _match_path_search_span(
+    host: str, path: str, path_patterns: tuple[re.Pattern[str], ...] | None = None
+) -> tuple[int, int, str] | None:
+    patterns = path_patterns
+    if patterns is None:
+        matched_patterns: list[re.Pattern[str]] = []
+        for _site_id, hosts, _rpp, _param, p_patterns in SEARCH_URL_RULES:
+            if any(_host_matches(host, domain) for domain in hosts):
+                matched_patterns.extend(p_patterns)
+        patterns = tuple(matched_patterns)
+    for pattern in patterns:
+        m = pattern.search(path)
+        if m and m.lastindex and m.lastindex >= 1:
+            return m.start(1), m.end(1), m.group(1)
+    return None
+
+
+def _extract_allowed_search_query(host: str, path: str, query: str) -> str:
+    if not query:
+        return ""
+    matched = _match_search_rule(host, path)
+    if matched is None:
+        return ""
+    param, path_patterns = matched
+    if _match_path_search_span(host, path, path_patterns) is not None:
+        return ""
+    if not param:
+        return ""
+    params = urllib.parse.parse_qs(query, keep_blank_values=False)
+    values = params.get(param)
+    if not values:
+        return ""
+    term = _normalize_search_term(values[0])
+    if not term:
+        return ""
+    return urllib.parse.urlencode([(param, term)])
 
 
 def canonical_url(value: str | None, *, allow_search_query: bool = True) -> str:
     """Strip query/fragment/userinfo and redact user/item identifiers in the path.
 
     When ``allow_search_query`` is True, keep only the configured search-term
-    query parameter on matching search result pages (FR-24 / §10.2 exception).
+    query parameter (or normalized path-embedded search term) on matching search
+    result pages (FR-24 / §10.2 exception). When False, strip all query strings
+    and redact path-embedded search terms to ``{search_term}``.
     """
     if not value:
         return ""
@@ -268,20 +382,37 @@ def canonical_url(value: str | None, *, allow_search_query: bool = True) -> str:
         return ""
     host = parsed.hostname.lower()
     raw_path = parsed.path or "/"
+    rule = _match_search_rule(host, raw_path)
+    path_span = (
+        _match_path_search_span(host, raw_path, rule[1])
+        if rule is not None
+        else _match_path_search_span(host, raw_path)
+    )
     kept_query = (
         _extract_allowed_search_query(host, raw_path, parsed.query)
         if allow_search_query
         else ""
     )
-    path = raw_path
-    if _host_matches(host, "x.com") or _host_matches(host, "twitter.com"):
-        path = re.sub(r"^/[^/]+/status/\d+", "/{user}/status/{id}", path)
-    elif _host_matches(host, "pixiv.net"):
-        path = re.sub(r"^/artworks/\d+", "/artworks/{id}", path)
-        path = re.sub(r"^/users/\d+", "/users/{id}", path)
-    elif _host_matches(host, "danbooru.donmai.us"):
-        path = re.sub(r"^/posts/\d+", "/posts/{id}", path)
-    path = re.sub(r"/\d{3,}", "/{id}", path)
+    if path_span is not None:
+        start, end, raw_term = path_span
+        prefix = re.sub(r"/\d{3,}", "/{id}", raw_path[:start])
+        suffix = re.sub(r"/\d{3,}", "/{id}", raw_path[end:])
+        if allow_search_query and rule is not None:
+            term = _normalize_search_term(urllib.parse.unquote(raw_term))
+            middle = urllib.parse.quote(term, safe="") if term else "{search_term}"
+        else:
+            middle = "{search_term}"
+        path = f"{prefix}{middle}{suffix}"
+    else:
+        path = raw_path
+        if _host_matches(host, "x.com") or _host_matches(host, "twitter.com"):
+            path = re.sub(r"^/[^/]+/status/\d+", "/{user}/status/{id}", path)
+        elif _host_matches(host, "pixiv.net"):
+            path = re.sub(r"^/artworks/\d+", "/artworks/{id}", path)
+            path = re.sub(r"^/users/\d+", "/users/{id}", path)
+        elif _host_matches(host, "danbooru.donmai.us"):
+            path = re.sub(r"^/posts/\d+", "/posts/{id}", path)
+        path = re.sub(r"/\d{3,}", "/{id}", path)
     netloc = parsed.netloc
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[-1]
@@ -1122,6 +1253,7 @@ class Collector:
             event.setdefault(
                 "site", urllib.parse.urlparse(item_url).hostname or ""
             )
+            _sanitize_item_author(str(event.get("source") or ""), item)
             event["received_at"] = now_iso()
             # Do not persist client IP, raw metadata, or URL query strings.
             event.pop("remote", None)

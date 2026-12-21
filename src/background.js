@@ -18,6 +18,7 @@ const DEFAULTS = {
   enabled: true,
   inventory: false,
   sampling: false,
+  explicitImageFetch: false,
   sites: { ...DEFAULT_SITES },
 };
 
@@ -29,6 +30,24 @@ const SAMPLE_DAILY_LIMIT = 100;
 const SAMPLE_CANDIDATE_LIMIT = 1000;
 const SAMPLE_GROUP_SIZE = 10;
 const SAMPLE_RETAIN_DAYS = 30;
+const SAMPLE_MAX_DWELL_SECONDS = 300;
+const EXPLICIT_IMAGE_FETCH_ACTIONS = new Set(["like", "save", "bookmark", "click"]);
+const EXPLICIT_IMAGE_FETCH_ROUTES = new Set(["action", "image_click", "context_menu"]);
+const IMAGE_FETCH_DAILY_LIMIT = 200;
+const IMAGE_FETCH_PER_MINUTE_LIMIT = 15;
+const IMAGE_FETCH_WINDOW_MS = 60_000;
+const IMAGE_FETCH_TIMEOUT_MS = 10_000;
+const IMAGE_FETCH_MAX_RAW_BYTES = 10 * 1024 * 1024;
+const IMAGE_FETCH_MAX_ENCODED_BYTES = 180_000;
+const IMAGE_FETCH_MAX_PIXELS = 16_000_000;
+const IMAGE_FETCH_ALLOWED_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const IMAGE_FETCH_DNR_RULE_BASE_ID = 1001;
 const ALLOWED_ENDPOINT_PORT = "8765";
 
 const IMAGE_RE = /\.(png|jpe?g|webp|gif|avif)(?:$|[?#])/i;
@@ -38,6 +57,10 @@ const recentClicks = new Map();
 let clearGeneration = 0;
 let flushInFlight = false;
 let sampleBuffer = [];
+let sampleCandidateQueue = Promise.resolve();
+let imageFetchQuotaQueue = Promise.resolve();
+let imageFetchRecentTimestamps = [];
+let imageFetchDnrSync = Promise.resolve();
 
 function isLoopbackHost(host) {
   if (host === "localhost" || host === "::1" || host === "[::1]") return true;
@@ -179,17 +202,43 @@ function normalizeSearchTerm(value) {
   return normalized.slice(0, SEARCH_TERM_MAX_LEN);
 }
 
+function safeDecodePathComponent(value) {
+  if (typeof value !== "string") return "";
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function matchPathSearchTerm(pathname, pathTermPatterns) {
+  const patterns = Array.isArray(pathTermPatterns) ? pathTermPatterns : [];
+  for (const pattern of patterns) {
+    if (typeof pattern !== "string" || !pattern) continue;
+    try {
+      const m = new RegExp(pattern, "d").exec(pathname);
+      if (m && m[1] !== undefined && m.indices && m.indices[1]) {
+        return { raw: m[1], start: m.indices[1][0], end: m.indices[1][1] };
+      }
+    } catch {
+      /* ignore invalid pattern */
+    }
+  }
+  return null;
+}
+
 function searchConfigForUrl(urlObj, source) {
   const search = SITES[source]?.search;
   if (!search || typeof search !== "object") return null;
   if (sourceForHost(urlObj.hostname) !== source) return null;
   const patterns = Array.isArray(search.resultPathPatterns) ? search.resultPathPatterns : [];
   const queryParam = typeof search.queryParam === "string" ? search.queryParam : "";
-  if (!patterns.length || !queryParam) return null;
+  const pathTermPatterns = Array.isArray(search.pathTermPatterns) ? search.pathTermPatterns : [];
+  if (!patterns.length || (!queryParam && !pathTermPatterns.length)) return null;
   if (!patterns.some((pattern) => typeof pattern === "string" && pattern && safeRegexTest(pattern, urlObj.pathname))) {
     return null;
   }
-  return { queryParam };
+  return { queryParam, pathTermPatterns };
 }
 
 function extractSearchTermFromUrl(rawUrl, source) {
@@ -203,6 +252,11 @@ function extractSearchTermFromUrl(rawUrl, source) {
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   const match = searchConfigForUrl(url, source);
   if (!match) return null;
+  const pathMatch = matchPathSearchTerm(url.pathname, match.pathTermPatterns);
+  if (pathMatch) {
+    return normalizeSearchTerm(safeDecodePathComponent(pathMatch.raw));
+  }
+  if (!match.queryParam) return null;
   const raw = url.searchParams.get(match.queryParam);
   if (raw === null) return null;
   return normalizeSearchTerm(raw);
@@ -210,6 +264,7 @@ function extractSearchTermFromUrl(rawUrl, source) {
 
 // §10.2 URL 赤化: 資格情報・フラグメント・検索語以外のクエリを常に除去する。
 // allowSearchParam=true かつ検索ホストの検索結果ページに限り、定義済みの検索語パラメータのみ残す。
+// allowSearchParam=false の場合はパス埋め込み検索語も {search_term} に赤化する。
 function redactEventUrl(rawUrl, source, { allowSearchParam = false } = {}) {
   if (!rawUrl || typeof rawUrl !== "string") return "";
   let url;
@@ -222,19 +277,35 @@ function redactEventUrl(rawUrl, source, { allowSearchParam = false } = {}) {
   url.username = "";
   url.password = "";
   url.hash = "";
+  let path = url.pathname;
   if (allowSearchParam) {
     const match = searchConfigForUrl(url, source);
     if (match) {
-      const term = normalizeSearchTerm(url.searchParams.get(match.queryParam));
-      if (term) {
-        url.search = "";
-        url.searchParams.set(match.queryParam, term);
-        return url.toString();
+      const pathMatch = matchPathSearchTerm(path, match.pathTermPatterns);
+      if (pathMatch) {
+        const term = normalizeSearchTerm(safeDecodePathComponent(pathMatch.raw));
+        const replacement = term ? encodeURIComponent(term) : "{search_term}";
+        path = `${path.slice(0, pathMatch.start)}${replacement}${path.slice(pathMatch.end)}`;
+        return `${url.origin}${path}`;
+      }
+      if (match.queryParam) {
+        const term = normalizeSearchTerm(url.searchParams.get(match.queryParam));
+        if (term) {
+          url.search = "";
+          url.searchParams.set(match.queryParam, term);
+          return url.toString();
+        }
       }
     }
+  } else {
+    const hostSource = sourceForHost(url.hostname);
+    const hostSearch = SITES[hostSource]?.search;
+    const pathMatch = matchPathSearchTerm(path, hostSearch?.pathTermPatterns);
+    if (pathMatch) {
+      path = `${path.slice(0, pathMatch.start)}{search_term}${path.slice(pathMatch.end)}`;
+    }
   }
-  url.search = "";
-  return url.toString();
+  return `${url.origin}${path}`;
 }
 
 function makeEvent(input) {
@@ -557,6 +628,7 @@ async function getStatus() {
     endpoint: settings.endpoint,
     endpointAllowed: isAllowedEndpoint(settings.endpoint),
     sampling: Boolean(settings.sampling),
+    explicitImageFetch: Boolean(settings.explicitImageFetch),
     sites: settings.sites,
     gapWarnings: activeGaps(gapsState, settings),
     pending: pending.length,
@@ -637,6 +709,287 @@ async function recordSuccess() {
 const IMAGE_DATA_KEYS = ["data", "blob", "base64", "content", "image_data", "data_url"];
 const IMAGE_EVENT_BUDGET = 900_000;
 const PENDING_IMAGE_BUDGET = 4_000_000;
+
+function imageFetchAllowedHostsFor(source) {
+  const hosts = SITES[source]?.imageFetchHosts;
+  if (!Array.isArray(hosts) || !hosts.length) return [];
+  return hosts.map((h) => String(h || "").toLowerCase()).filter(Boolean);
+}
+
+function managedImageFetchDnrRules(settings) {
+  const removeRuleIds = [];
+  const addRules = [];
+  let ruleId = IMAGE_FETCH_DNR_RULE_BASE_ID;
+  for (const [siteId, cfg] of Object.entries(SITES)) {
+    const referer = typeof cfg?.imageFetchReferer === "string" ? cfg.imageFetchReferer : "";
+    const hosts = Array.isArray(cfg?.imageFetchHosts) ? cfg.imageFetchHosts : [];
+    if (!referer || !hosts.length) continue;
+    for (const rawHost of hosts) {
+      const host = String(rawHost || "").toLowerCase();
+      if (!host) continue;
+      const id = ruleId++;
+      removeRuleIds.push(id);
+      if (settings?.enabled && settings.explicitImageFetch === true && siteEnabled(settings, siteId)) {
+        addRules.push({
+          id,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [{ header: "Referer", operation: "set", value: referer }],
+          },
+          condition: {
+            urlFilter: `||${host}/`,
+            tabIds: [-1],
+            resourceTypes: ["xmlhttprequest", "other", "image"],
+          },
+        });
+      }
+    }
+  }
+  return { removeRuleIds, addRules };
+}
+
+function syncImageFetchDnrRules(providedSettings = null) {
+  const op = imageFetchDnrSync.then(async () => {
+    const dnr = api?.declarativeNetRequest;
+    if (!dnr || typeof dnr.updateSessionRules !== "function") return;
+    const settings = providedSettings || (await getSettings());
+    const { removeRuleIds, addRules } = managedImageFetchDnrRules(settings);
+    if (!removeRuleIds.length && !addRules.length) return;
+    await dnr.updateSessionRules({ removeRuleIds, addRules });
+  });
+  imageFetchDnrSync = op.catch(() => {});
+  return op;
+}
+
+function sanitizeExplicitImageFetchUrl(rawUrl, source) {
+  if (typeof rawUrl !== "string" || !rawUrl) return null;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase();
+  const allowed = imageFetchAllowedHostsFor(source);
+  if (!allowed.includes(host)) return null;
+  url.username = "";
+  url.password = "";
+  url.hash = "";
+  return url.toString();
+}
+
+function canExplicitImageFetchEvent(event, settings) {
+  if (!settings?.enabled || settings.explicitImageFetch !== true) return false;
+  if (!event || event.removed === true) return false;
+  if (!siteEnabled(settings, event.source)) return false;
+  if (!EXPLICIT_IMAGE_FETCH_ACTIONS.has(event.action)) return false;
+  if (!EXPLICIT_IMAGE_FETCH_ROUTES.has(event.route)) return false;
+  return true;
+}
+
+function reserveImageFetchQuota() {
+  const op = imageFetchQuotaQueue.then(async () => {
+    const now = Date.now();
+    imageFetchRecentTimestamps = imageFetchRecentTimestamps.filter(
+      (ts) => now - ts < IMAGE_FETCH_WINDOW_MS,
+    );
+    if (imageFetchRecentTimestamps.length >= IMAGE_FETCH_PER_MINUTE_LIMIT) {
+      return { ok: false, reason: "rate_limit" };
+    }
+    const day = utcDay();
+    const { imageFetchState = null } = await api.storage.local.get({ imageFetchState: null });
+    const count = imageFetchState && imageFetchState.day === day ? Number(imageFetchState.count) || 0 : 0;
+    if (count >= IMAGE_FETCH_DAILY_LIMIT) {
+      return { ok: false, reason: "rate_limit" };
+    }
+    imageFetchRecentTimestamps.push(now);
+    await api.storage.local.set({ imageFetchState: { day, count: count + 1 } });
+    return { ok: true };
+  });
+  imageFetchQuotaQueue = op.catch(() => {});
+  return op;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function looksLikeRasterImage(bytes, contentType) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return false;
+  if (contentType === "image/png") {
+    return (
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+    );
+  }
+  if (contentType === "image/jpeg") {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (contentType === "image/gif") {
+    return (
+      bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+    );
+  }
+  if (contentType === "image/webp") {
+    return (
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    );
+  }
+  if (contentType === "image/avif") {
+    return (
+      bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+    );
+  }
+  return false;
+}
+
+async function encodeFetchedImage(bytes, contentType) {
+  if (bytes.byteLength <= IMAGE_FETCH_MAX_ENCODED_BYTES) {
+    return { data: bytesToBase64(bytes), contentType, error: null };
+  }
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
+    return { data: null, contentType: null, error: "size_limit" };
+  }
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(new Blob([bytes], { type: contentType }));
+    let baseW = bitmap.width;
+    let baseH = bitmap.height;
+    if (!(baseW > 0) || !(baseH > 0)) {
+      return { data: null, contentType: null, error: "encode_failed" };
+    }
+    if (baseW * baseH > IMAGE_FETCH_MAX_PIXELS) {
+      const scale = Math.sqrt(IMAGE_FETCH_MAX_PIXELS / (baseW * baseH));
+      baseW = Math.max(1, Math.floor(baseW * scale));
+      baseH = Math.max(1, Math.floor(baseH * scale));
+    }
+    const attempts = [
+      { maxDim: null, quality: 0.86 },
+      { maxDim: null, quality: 0.72 },
+      { maxDim: 1280, quality: 0.78 },
+      { maxDim: 800, quality: 0.72 },
+      { maxDim: 512, quality: 0.65 },
+    ];
+    for (const attempt of attempts) {
+      let w = baseW;
+      let h = baseH;
+      if (attempt.maxDim && Math.max(w, h) > attempt.maxDim) {
+        const scale = attempt.maxDim / Math.max(w, h);
+        w = Math.max(1, Math.floor(w * scale));
+        h = Math.max(1, Math.floor(h * scale));
+      }
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { data: null, contentType: null, error: "encode_failed" };
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const webp = await canvas.convertToBlob({ type: "image/webp", quality: attempt.quality });
+      if (webp && webp.size > 0 && webp.size <= IMAGE_FETCH_MAX_ENCODED_BYTES) {
+        const outBytes = new Uint8Array(await webp.arrayBuffer());
+        return { data: bytesToBase64(outBytes), contentType: "image/webp", error: null };
+      }
+    }
+    return { data: null, contentType: null, error: "size_limit" };
+  } catch {
+    return { data: null, contentType: null, error: "encode_failed" };
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") {
+      try {
+        bitmap.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+async function fetchExplicitImageOnce(fetchUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(fetchUrl, {
+      method: "GET",
+      cache: "force-cache",
+      credentials: "omit",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (!response.ok) return { data: null, contentType: null, error: "fetch_failed" };
+    const rawType = String(response.headers?.get?.("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!IMAGE_FETCH_ALLOWED_TYPES.has(rawType)) {
+      return { data: null, contentType: null, error: "fetch_failed" };
+    }
+    const contentLength = Number(response.headers?.get?.("content-length") || 0);
+    if (Number.isFinite(contentLength) && contentLength > IMAGE_FETCH_MAX_RAW_BYTES) {
+      return { data: null, contentType: null, error: "size_limit" };
+    }
+    const buf = await response.arrayBuffer();
+    if (!buf || buf.byteLength === 0) return { data: null, contentType: null, error: "fetch_failed" };
+    if (buf.byteLength > IMAGE_FETCH_MAX_RAW_BYTES) {
+      return { data: null, contentType: null, error: "size_limit" };
+    }
+    const bytes = new Uint8Array(buf);
+    if (!looksLikeRasterImage(bytes, rawType)) {
+      return { data: null, contentType: null, error: "fetch_failed" };
+    }
+    return await encodeFetchedImage(bytes, rawType);
+  } catch {
+    return { data: null, contentType: null, error: "fetch_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function enrichCorsBlockedImages(event, rawImages, initialSettings) {
+  if (!canExplicitImageFetchEvent(event, initialSettings)) return;
+  const images = Array.isArray(event.images) ? event.images : [];
+  if (!images.length) return;
+  if (SITES[event.source]?.imageFetchReferer) {
+    await syncImageFetchDnrRules(initialSettings);
+  }
+  for (let i = 0; i < images.length; i += 1) {
+    const image = images[i];
+    if (!image || image.data) continue;
+    const eligible =
+      image.download_error === "cors_blocked" ||
+      (event.route === "context_menu" && !image.download_error);
+    if (!eligible) continue;
+
+    // 各取得の直前に停止・サイト設定を再確認する（FR-5〜7）
+    const currentSettings = await getSettings();
+    if (!canExplicitImageFetchEvent(event, currentSettings)) break;
+
+    const rawUrl = rawImages?.[i]?.url || image.url;
+    const fetchUrl = sanitizeExplicitImageFetchUrl(rawUrl, event.source);
+    if (!fetchUrl) continue;
+
+    const quota = await reserveImageFetchQuota();
+    if (!quota.ok) {
+      image.download_error = quota.reason;
+      continue;
+    }
+
+    const result = await fetchExplicitImageOnce(fetchUrl);
+    if (result.data && result.contentType) {
+      image.data = result.data;
+      image.content_type = result.contentType;
+      delete image.download_error;
+    } else if (result.error) {
+      image.download_error = result.error;
+    }
+  }
+}
 
 function boundedEvent(event, budget) {
   const images = (event.images || []).map((image) => {
@@ -755,6 +1108,8 @@ async function postEvent(input) {
     // クリック直後に同じ画像を別タブで開いただけなら、click の1件にまとめる
     return false;
   }
+
+  await enrichCorsBlockedImages(event, input.images || [], settings);
 
   ensureCollector(event);
   if (!recordWithinLimit(event)) {
@@ -889,6 +1244,21 @@ async function saveSamplingState(state) {
   });
 }
 
+function clampSampleDwellSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(Math.round(n * 1000) / 1000, SAMPLE_MAX_DWELL_SECONDS);
+}
+
+function enqueueSampleCandidate(candidate) {
+  sampleCandidateQueue = sampleCandidateQueue
+    .then(() => handleSampleCandidate(candidate))
+    .catch((error) => {
+      recordBackgroundError(`sample-candidate: ${error?.message || String(error)}`).catch(() => {});
+    });
+  return sampleCandidateQueue;
+}
+
 async function handleSampleCandidate(candidate) {
   const settings = await getSettings();
   if (!settings.enabled || !settings.sampling) return;
@@ -904,10 +1274,11 @@ async function handleSampleCandidate(candidate) {
   if (state.candidates >= SAMPLE_CANDIDATE_LIMIT) state.capped = true;
 
   sampleBuffer.push({
+    source: candidate.source,
     url: candidate.url,
     width: candidate.width ?? null,
     height: candidate.height ?? null,
-    dwell_seconds: candidate.dwell_seconds ?? 0,
+    dwell_seconds: clampSampleDwellSeconds(candidate.dwell_seconds),
   });
 
   if (sampleBuffer.length >= SAMPLE_GROUP_SIZE) {
@@ -917,7 +1288,7 @@ async function handleSampleCandidate(candidate) {
     state.selected += 1;
     if (state.selected >= SAMPLE_DAILY_LIMIT) state.capped = true;
     await saveSamplingState(state);
-    await postSampleEvent(candidate.source, adopted, state);
+    await postSampleEvent(adopted.source || candidate.source, adopted, state);
     return;
   }
 
@@ -937,7 +1308,7 @@ async function postSampleEvent(source, adopted, state) {
         candidates: state.candidates,
         capped: state.capped,
         conditions:
-          "front-tab; >=300px; >=50% visible >=1s; UTC daily; 10% of deduped candidates",
+          "front-tab; >=300px; >=50% visible >=1s; dwell on exit/hide <=300s; UTC daily; 10% of deduped candidates",
       },
     },
     dwell_seconds: adopted.dwell_seconds ?? 0,
@@ -1083,6 +1454,7 @@ function createMenus() {
 
 api.runtime.onInstalled.addListener((details) => {
   createMenus();
+  syncImageFetchDnrRules().catch(() => {});
   if (details.reason === "install") {
     api.runtime.openOptionsPage?.();
   }
@@ -1090,6 +1462,7 @@ api.runtime.onInstalled.addListener((details) => {
 
 api.runtime.onStartup?.addListener(() => {
   createMenus();
+  syncImageFetchDnrRules().catch(() => {});
   flush();
 });
 
@@ -1113,7 +1486,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   } else if (message?.type === "health" && message.health) {
     updateHealth(message.health);
   } else if (message?.type === "sample-candidate" && message.source) {
-    handleSampleCandidate(message);
+    enqueueSampleCandidate(message);
   } else if (message?.type === "flush") {
     flush();
   } else if (message?.type === "clear") {
@@ -1196,11 +1569,15 @@ api.alarms.onAlarm.addListener((alarm) => {
 });
 
 changeGaps(() => {}).catch(() => {});
+syncImageFetchDnrRules().catch(() => {});
 updateBadge();
 
 api.storage.onChanged.addListener((changes) => {
   if (changes.enabled || changes.sites || changes.token || changes.endpoint) {
     updateGapsSettings(changes).catch(() => {});
+  }
+  if (changes.enabled || changes.sites || changes.explicitImageFetch) {
+    syncImageFetchDnrRules().catch(() => {});
   }
   if (
     (changes.enabled && changes.enabled.newValue) ||

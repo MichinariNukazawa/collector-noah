@@ -47,13 +47,47 @@ function normalizeSearchTerm(value) {
   return normalized.slice(0, SEARCH_TERM_MAX_LEN);
 }
 
-// FR-24 第1段: 検索結果ページの URL クエリのみから検索語を取る（フォーム入力値は読まない）。
+function safeDecodePathComponent(value) {
+  if (typeof value !== "string") return "";
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function matchPathSearchTerm(pathname, pathTermPatterns) {
+  const patterns = Array.isArray(pathTermPatterns) ? pathTermPatterns : [];
+  for (const pattern of patterns) {
+    if (typeof pattern !== "string" || !pattern) continue;
+    try {
+      const m = new RegExp(pattern, "d").exec(pathname);
+      if (m && m[1] !== undefined && m.indices && m.indices[1]) {
+        return { raw: m[1], start: m.indices[1][0], end: m.indices[1][1] };
+      }
+    } catch {
+      /* ignore invalid pattern */
+    }
+  }
+  return null;
+}
+
+function redactPathSearchTerms(pathname, config) {
+  const search = config?.search;
+  if (!search || typeof search !== "object") return pathname;
+  const m = matchPathSearchTerm(pathname, search.pathTermPatterns);
+  if (!m) return pathname;
+  return `${pathname.slice(0, m.start)}{search_term}${pathname.slice(m.end)}`;
+}
+
+// FR-24: 検索結果ページの URL（パスまたはクエリ）から検索語を取る（フォーム入力値は読まない）。
 function extractSearchTerm(rawUrl, source, config) {
   const search = config?.search;
   if (!search || typeof search !== "object") return null;
   const patterns = Array.isArray(search.resultPathPatterns) ? search.resultPathPatterns : [];
   const queryParam = typeof search.queryParam === "string" ? search.queryParam : "";
-  if (!patterns.length || !queryParam) return null;
+  const pathTermPatterns = Array.isArray(search.pathTermPatterns) ? search.pathTermPatterns : [];
+  if (!patterns.length || (!queryParam && !pathTermPatterns.length)) return null;
   let url;
   try {
     url = new URL(rawUrl);
@@ -71,6 +105,11 @@ function extractSearchTerm(rawUrl, source, config) {
     }
   });
   if (!matched) return null;
+  const pathMatch = matchPathSearchTerm(url.pathname, pathTermPatterns);
+  if (pathMatch) {
+    return normalizeSearchTerm(safeDecodePathComponent(pathMatch.raw));
+  }
+  if (!queryParam) return null;
   const raw = url.searchParams.get(queryParam);
   if (raw === null) return null;
   return normalizeSearchTerm(raw);
@@ -85,6 +124,10 @@ function safeUrl(value) {
     url.search = "";
     url.hash = "";
     let path = url.pathname;
+    const hostCfg = SITES[sourceForHost(url.hostname)];
+    if (hostCfg) {
+      path = redactPathSearchTerms(path, hostCfg);
+    }
     if (url.hostname.endsWith("x.com") || url.hostname.endsWith("twitter.com")) {
       path = path.replace(/^\/[^/]+\/status\/\d+/, "/{user}/status/{id}");
       // プロフィールパス（単一セグメント）を赤化
@@ -238,6 +281,31 @@ async function imageEntryWithCapture(img) {
   }
 }
 
+function normalizeAuthorCandidateUrl(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const url = new URL(raw, location.href);
+    url.username = "";
+    url.password = "";
+    return url.href;
+  } catch {
+    return raw;
+  }
+}
+
+function collectAuthorElementCandidates(el, out) {
+  if (!el) return;
+  const rawHref = el.getAttribute?.("href");
+  if (rawHref) {
+    const resolved = normalizeAuthorCandidateUrl(rawHref);
+    if (resolved) out.push(resolved);
+  }
+  for (const attr of ["data-user-id", "data-author-id", "data-id"]) {
+    const v = el.getAttribute?.(attr);
+    if (v) out.push(v);
+  }
+}
+
 function enrichItem(item, config, container) {
   const root = container || document;
 
@@ -289,12 +357,14 @@ function enrichItem(item, config, container) {
   }
 
   // FR-23: 作者
-  if (config?.authorSelector) {
+  if (config?.authorSelector || config?.authorIdPattern) {
     let nameEl = null;
-    try {
-      nameEl = root.querySelector(config.authorSelector);
-    } catch {
-      nameEl = null;
+    if (config?.authorSelector) {
+      try {
+        nameEl = root.querySelector(config.authorSelector);
+      } catch {
+        nameEl = null;
+      }
     }
     const nameRaw = nameEl
       ? String(nameEl.textContent || "").replace(/\s+/g, " ").trim()
@@ -308,29 +378,88 @@ function enrichItem(item, config, container) {
     let id = null;
     let idFound = false;
     if (config?.authorIdPattern) {
-      const candidates = [];
+      let authorIdRe = null;
       try {
-        for (const el of root.querySelectorAll("*")) {
-          for (const attr of ["href", "data-user-id", "data-author-id", "data-id"]) {
-            const v = el.getAttribute?.(attr);
-            if (v) candidates.push(v);
+        authorIdRe = new RegExp(config.authorIdPattern);
+      } catch {
+        authorIdRe = null;
+      }
+      if (authorIdRe) {
+        const excludedIds = new Set(
+          (Array.isArray(config?.authorIdExclude) ? config.authorIdExclude : []).map((v) =>
+            String(v).toLowerCase()
+          )
+        );
+        const candidates = [];
+        const hasScopedContainer = Boolean(container && container !== document);
+        const hasContainerSelectors =
+          Array.isArray(config?.containerSelectors) && config.containerSelectors.length > 0;
+        const canScanRoot = hasScopedContainer || !hasContainerSelectors;
+
+        if (nameEl) {
+          collectAuthorElementCandidates(nameEl, candidates);
+          const closestAnchor = nameEl.closest?.("a[href]");
+          if (closestAnchor && closestAnchor !== nameEl) {
+            collectAuthorElementCandidates(closestAnchor, candidates);
+          }
+          try {
+            for (const anchor of nameEl.querySelectorAll?.("a[href]") || []) {
+              collectAuthorElementCandidates(anchor, candidates);
+            }
+          } catch {
+            /* ignore */
           }
         }
-      } catch {
-        /* ignore */
-      }
-      candidates.push(location.href);
-      for (const candidate of candidates) {
-        let m = null;
-        try {
-          m = String(candidate).match(new RegExp(config.authorIdPattern));
-        } catch {
-          m = null;
+
+        const authorIdSelectors = Array.isArray(config?.authorIdSelectors)
+          ? config.authorIdSelectors
+          : [];
+        if (authorIdSelectors.length) {
+          if (canScanRoot) {
+            for (const selector of authorIdSelectors) {
+              let matchedEls = [];
+              try {
+                matchedEls = Array.from(root.querySelectorAll(selector));
+              } catch {
+                matchedEls = [];
+              }
+              for (const el of matchedEls) {
+                collectAuthorElementCandidates(el, candidates);
+              }
+            }
+          }
+          if (item?.url) {
+            const resolvedItemUrl = normalizeAuthorCandidateUrl(item.url);
+            if (resolvedItemUrl) candidates.push(resolvedItemUrl);
+          }
+        } else {
+          if (item?.url) {
+            const resolvedItemUrl = normalizeAuthorCandidateUrl(item.url);
+            if (resolvedItemUrl) candidates.push(resolvedItemUrl);
+          }
+          if (canScanRoot) {
+            try {
+              for (const el of root.querySelectorAll("*")) {
+                collectAuthorElementCandidates(el, candidates);
+              }
+            } catch {
+              /* ignore */
+            }
+          }
         }
-        if (m && m[1] !== undefined) {
-          id = String(m[1]);
-          idFound = true;
-          break;
+
+        const resolvedPageUrl = normalizeAuthorCandidateUrl(location.href);
+        if (resolvedPageUrl) candidates.push(resolvedPageUrl);
+
+        for (const candidate of candidates) {
+          const m = String(candidate).match(authorIdRe);
+          if (m && m[1] !== undefined) {
+            const matchedId = String(m[1]).trim();
+            if (!matchedId || excludedIds.has(matchedId.toLowerCase())) continue;
+            id = matchedId;
+            idFound = true;
+            break;
+          }
         }
       }
     }
@@ -353,9 +482,13 @@ function itemFor(el, config) {
   const spec = config?.item || {};
   const containerSelector = (config?.containerSelectors || []).join(",");
   const container = (containerSelector && el?.closest?.(containerSelector)) || document;
+  const hasScopedContainer = Boolean(container && container !== document);
+  const hasContainerSelectors =
+    Array.isArray(config?.containerSelectors) && config.containerSelectors.length > 0;
+  const canQueryContainer = hasScopedContainer || !hasContainerSelectors;
 
   let url = el?.closest?.("a[href]")?.href || null;
-  if (!url && spec.urlSelector) {
+  if (!url && spec.urlSelector && canQueryContainer) {
     try {
       url = container.querySelector(spec.urlSelector)?.href || null;
     } catch {
@@ -829,9 +962,40 @@ setInterval(periodicProbe, 5000);
 const SAMPLE_MIN_SIZE = 300;
 const SAMPLE_VISIBLE_RATIO = 0.5;
 const SAMPLE_VISIBLE_MS = 1000;
+const SAMPLE_MAX_DWELL_MS = 300_000;
+const SAMPLE_MAX_ACTIVE = 200;
+const SAMPLE_MAX_REPORTED = 500;
 let sampleObserver = null;
-const sampleTimers = new Map();
+const sampleActive = new Map();
+const sampleReported = new Set();
 let sampleWatched = new WeakSet();
+let samplePageSalt = "";
+
+function sampleNow() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function sampleSiteActive() {
+  if (!samplingEnabled || !enabled) return null;
+  const site = currentSite();
+  if (!site.config || sites[site.source] !== true) return null;
+  return site;
+}
+
+function sampleReportKey(url) {
+  return hashUrl(`${samplePageSalt}|${url}`);
+}
+
+function markSampleReported(key) {
+  if (sampleReported.has(key)) return;
+  sampleReported.add(key);
+  while (sampleReported.size > SAMPLE_MAX_REPORTED) {
+    const oldest = sampleReported.values().next().value;
+    sampleReported.delete(oldest);
+  }
+}
 
 function qualifySampleImage(img) {
   if (!img || !img.complete) return false;
@@ -841,23 +1005,26 @@ function qualifySampleImage(img) {
   return true;
 }
 
-function reportSampleCandidate(img) {
-  if (!samplingEnabled || !enabled) return;
-  if (document.visibilityState !== "visible") return;
-  const { source, config } = currentSite();
-  if (!config || sites[source] !== true) return;
+function sampleMetaFor(img, config) {
+  if (!qualifySampleImage(img)) return null;
   const url = img.currentSrc || img.src || "";
-  if (!url || url.startsWith("data:") || url.startsWith("blob:")) return;
-  if (!matchesImageUrl(url, config.imageUrlPattern || "")) return;
-  const dwellStart = img.__atelierSampleVisibleStart || Date.now();
-  const dwellSeconds = Math.max(0, (Date.now() - dwellStart) / 1000);
+  if (!url || url.startsWith("data:") || url.startsWith("blob:")) return null;
+  if (!matchesImageUrl(url, config.imageUrlPattern || "")) return null;
+  return {
+    url,
+    width: img.naturalWidth || null,
+    height: img.naturalHeight || null,
+  };
+}
+
+function reportSampleCandidate(source, meta, dwellSeconds) {
   try {
     const pending = api.runtime.sendMessage({
       type: "sample-candidate",
       source,
-      url,
-      width: img.naturalWidth || null,
-      height: img.naturalHeight || null,
+      url: meta.url,
+      width: meta.width,
+      height: meta.height,
       dwell_seconds: dwellSeconds,
     });
     if (pending && typeof pending.catch === "function") pending.catch(() => {});
@@ -866,32 +1033,134 @@ function reportSampleCandidate(img) {
   }
 }
 
+function finalizeSampleState(state, now) {
+  if (!state || state.startedAt === null) return false;
+  const elapsedMs = Math.max(0, now - state.startedAt);
+  state.startedAt = null;
+  if (elapsedMs < SAMPLE_VISIBLE_MS) return false;
+  const site = sampleSiteActive();
+  if (!site) return false;
+  const key = sampleReportKey(state.url);
+  if (sampleReported.has(key)) return true;
+  const clampedMs = Math.min(elapsedMs, SAMPLE_MAX_DWELL_MS);
+  const dwellSeconds = Math.round(clampedMs) / 1000;
+  markSampleReported(key);
+  reportSampleCandidate(site.source, state, dwellSeconds);
+  return true;
+}
+
+function sweepDisconnectedSampleImages(now = sampleNow()) {
+  for (const [img, state] of Array.from(sampleActive.entries())) {
+    if (img.isConnected) continue;
+    finalizeSampleState(state, now);
+    sampleActive.delete(img);
+  }
+}
+
+function enforceSampleActiveLimit(now) {
+  if (sampleActive.size < SAMPLE_MAX_ACTIVE) return;
+  sweepDisconnectedSampleImages(now);
+  while (sampleActive.size >= SAMPLE_MAX_ACTIVE) {
+    const oldest = sampleActive.entries().next().value;
+    if (!oldest) break;
+    const [oldImg, oldState] = oldest;
+    finalizeSampleState(oldState, now);
+    sampleActive.delete(oldImg);
+  }
+}
+
 function onSampleIntersection(entries) {
+  const site = sampleSiteActive();
+  if (!site) return;
+  const now = sampleNow();
+  const docVisible = document.visibilityState === "visible";
+
   for (const entry of entries) {
     const target = entry.target;
-    if (entry.intersectionRatio >= SAMPLE_VISIBLE_RATIO) {
-      if (!sampleTimers.has(target)) {
-        target.__atelierSampleVisibleStart = Date.now();
-        const timer = setTimeout(() => {
-          sampleTimers.delete(target);
-          if (target.__atelierSampleVisible) reportSampleCandidate(target);
-        }, SAMPLE_VISIBLE_MS);
-        sampleTimers.set(target, timer);
+    const isVisible = Boolean(entry.isIntersecting) && entry.intersectionRatio >= SAMPLE_VISIBLE_RATIO;
+    const existing = sampleActive.get(target);
+
+    if (existing) {
+      const currentUrl = target.currentSrc || target.src || "";
+      if (existing.url !== currentUrl) {
+        finalizeSampleState(existing, now);
+        sampleActive.delete(target);
       }
-      target.__atelierSampleVisible = true;
-    } else {
-      target.__atelierSampleVisible = false;
-      const timer = sampleTimers.get(target);
-      if (timer) {
-        clearTimeout(timer);
-        sampleTimers.delete(target);
+    }
+
+    if (isVisible) {
+      const state = sampleActive.get(target);
+      if (state) {
+        state.visible = true;
+        if (docVisible && state.startedAt === null) {
+          if (sampleReported.has(sampleReportKey(state.url))) {
+            sampleActive.delete(target);
+          } else {
+            state.startedAt = now;
+          }
+        }
+      } else {
+        const meta = sampleMetaFor(target, site.config);
+        if (!meta) continue;
+        if (sampleReported.has(sampleReportKey(meta.url))) continue;
+        enforceSampleActiveLimit(now);
+        sampleActive.set(target, {
+          url: meta.url,
+          width: meta.width,
+          height: meta.height,
+          startedAt: docVisible ? now : null,
+          visible: true,
+        });
+      }
+    } else if (sampleActive.has(target)) {
+      const state = sampleActive.get(target);
+      finalizeSampleState(state, now);
+      sampleActive.delete(target);
+    }
+  }
+}
+
+function onSampleVisibilityChange() {
+  if (!sampleObserver) return;
+  const now = sampleNow();
+  if (document.visibilityState !== "visible") {
+    for (const [img, state] of Array.from(sampleActive.entries())) {
+      const reported = finalizeSampleState(state, now);
+      if (reported || !img.isConnected) {
+        sampleActive.delete(img);
+      }
+    }
+    return;
+  }
+  const site = sampleSiteActive();
+  if (!site) return;
+  for (const [img, state] of Array.from(sampleActive.entries())) {
+    if (!img.isConnected) {
+      sampleActive.delete(img);
+      continue;
+    }
+    if (state.visible && state.startedAt === null) {
+      if (sampleReported.has(sampleReportKey(state.url))) {
+        sampleActive.delete(img);
+      } else {
+        state.startedAt = now;
       }
     }
   }
 }
 
+function onSamplePageHide() {
+  if (!sampleObserver) return;
+  const now = sampleNow();
+  for (const [, state] of Array.from(sampleActive.entries())) {
+    finalizeSampleState(state, now);
+  }
+  sampleActive.clear();
+}
+
 function observeSampleImages() {
   if (!sampleObserver) return;
+  sweepDisconnectedSampleImages();
   for (const img of document.images) {
     if (sampleWatched.has(img)) continue;
     if (!qualifySampleImage(img)) continue;
@@ -902,10 +1171,16 @@ function observeSampleImages() {
 
 function startSampling() {
   if (sampleObserver || typeof IntersectionObserver !== "function") return;
+  if (!sampleSiteActive()) return;
+  samplePageSalt = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
   sampleWatched = new WeakSet();
+  sampleActive.clear();
+  sampleReported.clear();
   sampleObserver = new IntersectionObserver(onSampleIntersection, {
     threshold: [0, 0.25, 0.5, 0.75, 1],
   });
+  document.addEventListener("visibilitychange", onSampleVisibilityChange);
+  window.addEventListener("pagehide", onSamplePageHide);
   observeSampleImages();
 }
 
@@ -914,9 +1189,16 @@ function stopSampling() {
     sampleObserver.disconnect();
     sampleObserver = null;
   }
-  for (const timer of sampleTimers.values()) clearTimeout(timer);
-  sampleTimers.clear();
+  document.removeEventListener("visibilitychange", onSampleVisibilityChange);
+  window.removeEventListener("pagehide", onSamplePageHide);
+  sampleActive.clear();
+  sampleReported.clear();
   sampleWatched = new WeakSet();
+}
+
+function configureSampling() {
+  if (sampleSiteActive()) startSampling();
+  else stopSampling();
 }
 
 if (document.documentElement) {
@@ -1523,7 +1805,7 @@ api.storage.local.get({ enabled: true, sites: DEFAULT_SITES, inventory: false, s
   samplingEnabled = value.sampling === true;
   scheduleProbe(1500);
   configureGaps();
-  if (samplingEnabled) startSampling();
+  configureSampling();
 });
 
 api.storage.onChanged.addListener((changes) => {
@@ -1531,9 +1813,6 @@ api.storage.onChanged.addListener((changes) => {
   if (changes.sites) sites = { ...DEFAULT_SITES, ...(changes.sites.newValue || {}) };
   if (changes.enabled || changes.sites) configureGaps();
   if (changes.inventory) inventoryEnabled = changes.inventory.newValue === true;
-  if (changes.sampling) {
-    samplingEnabled = changes.sampling.newValue === true;
-    if (samplingEnabled) startSampling();
-    else stopSampling();
-  }
+  if (changes.sampling) samplingEnabled = changes.sampling.newValue === true;
+  if (changes.enabled || changes.sites || changes.sampling) configureSampling();
 });

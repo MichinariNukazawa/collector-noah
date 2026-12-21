@@ -1,10 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Collector Noah",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Collect images you click, open, like, or save into your local Collector Noah.",
-  "permissions": ["storage", "contextMenus", "tabs", "alarms"],
-  "host_permissions": ["http://127.0.0.1:8765/*"],
+  "permissions": ["storage", "contextMenus", "tabs", "alarms", "declarativeNetRequestWithHostAccess"],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://pbs.twimg.com/*",
+    "https://i.pximg.net/*",
+    "https://cdn.donmai.us/*",
+    "https://pics.dmm.co.jp/*",
+    "https://doujin-assets.dmm.co.jp/*",
+    "https://img.dlsite.jp/*",
+    "https://melonbooks.akamaized.net/*"
+  ],
   "background": {
     "scripts": ["background.js"]
   },

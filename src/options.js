@@ -7,6 +7,7 @@ const DEFAULTS = {
   enabled: true,
   inventory: false,
   sampling: false,
+  explicitImageFetch: false,
   sites: Object.fromEntries(Object.keys(ALL_SITES).map((id) => [id, true])),
 };
 
@@ -81,6 +82,7 @@ async function load() {
   $("enabled").checked = Boolean(settings.enabled);
   $("inventory").checked = settings.inventory === true;
   $("sampling").checked = settings.sampling === true;
+  $("explicitImageFetch").checked = settings.explicitImageFetch === true;
   writeSites(settings.sites);
 
   const { pending = [] } = await api.storage.local.get({ pending: [] });
@@ -103,6 +105,7 @@ async function save() {
     enabled,
     inventory: $("inventory").checked,
     sampling: $("sampling").checked,
+    explicitImageFetch: $("explicitImageFetch").checked,
     sites: readSites(),
   });
   setStatus(

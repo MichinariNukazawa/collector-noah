@@ -121,9 +121,10 @@ const SAMPLE_HTML = `<!doctype html>
   ${Array.from(
     { length: 10 },
     (_, i) =>
-      `<img class="sample" src="https://pbs.twimg.com/media/SAMPLE${i}?format=jpg" alt="画像" width="400" height="400">`,
+      `<img class="sample" src="https://pbs.twimg.com/media/SAMPLE${i}?format=jpg" alt="画像" width="240" height="240">`,
   ).join("\n  ")}
-</article>`;
+</article>
+<div style="height:2400px"></div>`;
 
 const X_HEALTH_OK = `<!doctype html>
 <meta charset="utf-8">
@@ -208,6 +209,38 @@ const X_SEARCH_HTML = `<!doctype html>
   <button data-testid="like" id="xSearchLike" aria-label="いいね" aria-pressed="false">1</button>
 </article>`;
 
+const X_AUTHOR_REGRESSION_HTML = `<!doctype html>
+<meta charset="utf-8">
+<nav>
+  <a data-testid="AppTabBar_Profile_Link" href="/logged_in_self">プロフィール</a>
+</nav>
+<article data-testid="tweet" id="relPost">
+  <div data-testid="socialContext"><a href="/reposter_user">reposted</a></div>
+  <div data-testid="User-Name">
+    <a href="/real_artist"><span>Real Artist</span></a>
+    <a href="/real_artist/status/555"><time>1分</time></a>
+  </div>
+  <div data-testid="tweetText"><a href="/hashtag/art">#art</a> <a href="/mentioned_user">@mentioned_user</a></div>
+  <img id="relImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/REL555?format=jpg" alt="画像" width="400" height="400">
+  <button data-testid="like" id="relLike" aria-label="いいね" aria-pressed="false">1</button>
+</article>
+<article data-testid="tweet" id="statusOnlyPost">
+  <a href="/status_only_author/status/556"><time>2分</time></a>
+  <img id="statusOnlyImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/REL556?format=jpg" alt="画像" width="400" height="400">
+  <button data-testid="like" id="statusOnlyLike" aria-label="いいね" aria-pressed="false">2</button>
+</article>
+<article data-testid="tweet" id="reservedLinkPost">
+  <a href="/i/web/status/666"><time>3分</time></a>
+  <a href="/hashtag/foo">#foo</a>
+  <img id="reservedLinkImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/RES666?format=jpg" alt="画像" width="400" height="400">
+  <button data-testid="like" id="reservedLinkLike" aria-label="いいね" aria-pressed="false">3</button>
+</article>
+<article data-testid="tweet" id="noLinkPost">
+  <img id="noLinkImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/NOLINK667?format=jpg" alt="画像" width="400" height="400">
+  <button data-testid="like" id="noLinkLike" aria-label="いいね" aria-pressed="false">4</button>
+</article>
+<img id="outsideArticleImg" crossorigin="anonymous" src="https://pbs.twimg.com/media/OUTSIDE668?format=jpg" alt="画像" width="400" height="400">`;
+
 const PIXIV_SEARCH_HTML = `<!doctype html>
 <meta charset="utf-8">
 <main>
@@ -231,6 +264,36 @@ const DANBOORU_DETAIL_HTML = `<!doctype html>
 <main id="post-view">
   <img id="image" crossorigin="anonymous" src="https://cdn.donmai.us/sample/detail-db.jpg?token=DBDETAIL_IMG_SECRET" alt="投稿" width="400" height="400">
   <button id="fav-button" type="button">Favorite</button>
+</main>`;
+
+const DMM_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main>
+  <form>
+    <input id="dmmSearchInput" type="search" name="searchstr" value="FORM_SECRET_DMM">
+    <textarea id="dmmSearchNotes">TEXTAREA_SECRET_DMM</textarea>
+  </form>
+  <img id="dmmSearchImg" crossorigin="anonymous" src="https://pics.dmm.co.jp/digital/doujin/d_search/d_searchps.jpg?token=DMMIMG_SECRET#DMMIMG_FRAG" alt="検索結果" width="400" height="400">
+</main>`;
+
+const DLSITE_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main>
+  <form>
+    <input id="dlsiteSearchInput" type="search" name="keyword" value="FORM_SECRET_DLSITE">
+    <textarea id="dlsiteSearchNotes">TEXTAREA_SECRET_DLSITE</textarea>
+  </form>
+  <img id="dlsiteSearchImg" crossorigin="anonymous" src="https://img.dlsite.jp/modpub/images2/work/doujin/RJSEARCH.jpg?token=DLIMG_SECRET#DLIMG_FRAG" alt="検索結果" width="400" height="400">
+</main>`;
+
+const MELON_SEARCH_HTML = `<!doctype html>
+<meta charset="utf-8">
+<main>
+  <form>
+    <input id="melonSearchInput" type="search" name="name" value="FORM_SECRET_MELON">
+    <textarea id="melonSearchNotes">TEXTAREA_SECRET_MELON</textarea>
+  </form>
+  <img id="melonSearchImg" crossorigin="anonymous" src="https://melonbooks.akamaized.net/item/search-mb.jpg?token=MBIMG_SECRET#MBIMG_FRAG" alt="検索結果" width="400" height="400">
 </main>`;
 
 // --- モック受信アプリ（127.0.0.1:8765） ---
@@ -321,6 +384,12 @@ function check(name, ok, detail = "") {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitForReceived = async (count = 1, timeoutMs = 3000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (received.length < count && Date.now() < deadline) {
+    await sleep(50);
+  }
+};
 
 await new Promise((resolve) => server.listen(8765, "127.0.0.2", resolve));
 
@@ -403,22 +472,33 @@ try {
     }),
   );
   await context.route("https://www.melonbooks.co.jp/**", (route) => {
-    const url = route.request().url();
-    const body = url.includes("/book/list.php") ? MELON_LIST_HTML : MELON_HTML;
+    const pathname = new URL(route.request().url()).pathname;
+    let body = MELON_HTML;
+    if (pathname.includes("/book/list.php")) body = MELON_LIST_HTML;
+    else if (pathname === "/search/search.php") body = MELON_SEARCH_HTML;
     return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
   });
   await context.route("https://melonbooks.akamaized.net/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/png", body: PNG }),
   );
-  await context.route("https://www.dlsite.com/**", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: DLSITE_HTML }),
-  );
+  await context.route("https://www.dlsite.com/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = /^\/[^/]+\/fsr(?:\/|$)/.test(pathname) ? DLSITE_SEARCH_HTML : DLSITE_HTML;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+  });
   await context.route("https://img.dlsite.jp/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/png", body: PNG }),
   );
-  await context.route("https://www.dmm.co.jp/**", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: DMM_HTML }),
-  );
+  await context.route("https://www.dmm.co.jp/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = /^\/search(?:\/|$)|\/-\/search(?:\/|$)/.test(pathname) ? DMM_SEARCH_HTML : DMM_HTML;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+  });
+  await context.route("https://book.dmm.co.jp/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = /^\/search(?:\/|$)/.test(pathname) ? DMM_SEARCH_HTML : DMM_HTML;
+    return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+  });
   await context.route("https://pics.dmm.co.jp/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/png", body: PNG }),
   );
@@ -428,6 +508,7 @@ try {
   check("初期状態: enabled は既定 true", initStatus.enabled === true, JSON.stringify(initStatus));
   check("初期状態: tokenSet は false", initStatus.tokenSet === false, JSON.stringify(initStatus));
   check("初期状態: sampling は既定 false", initStatus.sampling === false, JSON.stringify(initStatus));
+  check("初期状態: explicitImageFetch は既定 false", initStatus.explicitImageFetch === false, JSON.stringify(initStatus));
   const initSettings = await worker.evaluate(() => getSettings());
   check("初期状態: inventory は既定 false", initSettings.inventory === false, JSON.stringify(initSettings));
   check("初期状態: Token未設定バッジは !", (await badge()) === "!", await badge());
@@ -438,6 +519,7 @@ try {
   check("初期設定画面: 収集を有効にする が既定チェック済み", await initOptions.isChecked("#enabled"));
   check("初期設定画面: 閲覧サンプルは既定OFF", !(await initOptions.isChecked("#sampling")));
   check("初期設定画面: 棚卸しは既定OFF", !(await initOptions.isChecked("#inventory")));
+  check("初期設定画面: 明示操作の画像取得は既定OFF", !(await initOptions.isChecked("#explicitImageFetch")));
   await initOptions.fill("#endpoint", "http://127.0.0.2:8765");
   await initOptions.click("#save");
   await sleep(300);
@@ -625,6 +707,76 @@ try {
     String(truncEvent?.item?.tags?.[0]?.length),
   );
 
+  // --- X: author.id 回帰（タイムライン相対hrefの抽出・予約パス誤抽出防止） ---
+  const prevXHtml = xHtml;
+  xHtml = X_AUTHOR_REGRESSION_HTML;
+  const authorPage = await context.newPage();
+  await authorPage.goto("https://x.com/home");
+  await authorPage.waitForSelector("#relLike", { timeout: 10000 });
+  await sleep(300);
+
+  clearReceived();
+  await authorPage.click("#relLike");
+  await sleep(500);
+  check(
+    "X author回帰: 相対hrefのUser-Nameから投稿者ハンドルを抽出しリポスト者を拾わない",
+    received.length === 1 && received[0]?.item?.author?.id === "real_artist",
+    JSON.stringify(received[0]?.item),
+  );
+
+  clearReceived();
+  await authorPage.click("#statusOnlyLike");
+  await sleep(500);
+  check(
+    "X author回帰: 相対statusリンクから投稿者ハンドルを抽出",
+    received.length === 1 && received[0]?.item?.author?.id === "status_only_author",
+    JSON.stringify(received[0]?.item),
+  );
+
+  clearReceived();
+  await authorPage.click("#reservedLinkLike");
+  await sleep(500);
+  check(
+    "X author回帰: /i/web/status や /hashtag しかない投稿で予約パスや home を記録しない",
+    received.length === 1 && received[0]?.item?.author === undefined,
+    JSON.stringify(received[0]?.item),
+  );
+
+  clearReceived();
+  await authorPage.click("#noLinkLike");
+  await sleep(500);
+  check(
+    "X author回帰: /home 上のリンクなし投稿で home を author.id に記録しない",
+    received.length === 1 && received[0]?.item?.author === undefined,
+    JSON.stringify(received[0]?.item),
+  );
+
+  clearReceived();
+  await authorPage.click("#outsideArticleImg");
+  await sleep(500);
+  check(
+    "X author回帰: article外の画像クリックでサイドバーのプロフィールや home を誤抽出しない",
+    received.length === 1 && received[0]?.item?.author === undefined,
+    JSON.stringify(received[0]?.item),
+  );
+
+  for (const reservedPath of ["/explore", "/notifications", "/messages", "/bookmarks", "/compose/post", "/settings"]) {
+    clearReceived();
+    await authorPage.goto(`https://x.com${reservedPath}`);
+    await authorPage.waitForSelector("#noLinkLike", { timeout: 10000 });
+    await sleep(250);
+    await authorPage.click("#noLinkLike");
+    await sleep(450);
+    check(
+      `X author回帰: ${reservedPath} で予約パスを author.id に記録しない`,
+      received.length === 1 && received[0]?.item?.author === undefined,
+      JSON.stringify(received[0]?.item),
+    );
+  }
+
+  await authorPage.close();
+  xHtml = prevXHtml;
+
   // --- X: 本人コメント（FR-11） ---
   clearReceived();
   await page.click("#replyBtn");
@@ -758,8 +910,9 @@ try {
   const pixiv = await context.newPage();
   await pixiv.goto("https://www.pixiv.net/artworks/12345");
   await pixiv.waitForSelector("#save", { timeout: 10000 });
+  await sleep(300);
   await pixiv.click("#save");
-  await sleep(700);
+  await waitForReceived(1, 3000);
 
   check("Pixiv: 1件", received.length === 1, JSON.stringify(received));
   check("Pixiv: save を検出", received[0]?.action === "save", String(received[0]?.action));
@@ -915,6 +1068,11 @@ try {
   await xSearchPage.click("#xSearchImg");
   await sleep(600);
   check("X検索: 画像クリックを受信", received.length === 1, JSON.stringify(received));
+  check(
+    "X検索: 予約パス search を author.id に記録しない",
+    received[0]?.item?.author === undefined,
+    JSON.stringify(received[0]?.item?.author),
+  );
   check("X検索: search_term を取得", received[0]?.search_term === "blue sky", String(received[0]?.search_term));
   check("X検索: surface は search", received[0]?.surface === "search", String(received[0]?.surface));
   check(
@@ -1012,9 +1170,10 @@ try {
   const pixivSearchPage = await context.newPage();
   await pixivSearchPage.goto("https://www.pixiv.net/search.php?word=%E9%A2%A8%E6%99%AF+%E7%A9%BA&s_mode=s_tag&token=PIXIV_Q_SECRET#PIXIV_FRAG");
   await pixivSearchPage.waitForSelector("#pixivSearchImg", { timeout: 10000 });
+  await sleep(300);
   await pixivSearchPage.fill("#pixivSearchInput", "FORM_TYPED_PIXIV");
   await pixivSearchPage.click("#pixivSearchImg");
-  await sleep(600);
+  await waitForReceived(1, 3000);
   check("Pixiv検索: search_term を取得", received[0]?.search_term === "風景 空", JSON.stringify(received));
   check(
     "Pixiv検索: item.url は word パラメータのみ保持",
@@ -1085,24 +1244,166 @@ try {
   );
   await nonSearchX.close();
 
+  // --- FR-24 第2段（DMM / DLsite / Melonbooks 検索結果ページ URL からの検索語収集・赤化・プライバシー回帰） ---
+  // 1) DMM クエリ形式（book.dmm.co.jp/search/?searchstr=...）
   clearReceived();
-  const dmmSearchPage = await context.newPage();
-  await dmmSearchPage.goto("https://www.dmm.co.jp/search/?searchstr=DMM_PHASE2_ONLY&token=DMM_Q_SECRET");
-  await dmmSearchPage.waitForSelector("#dmmfav", { timeout: 10000 });
-  await dmmSearchPage.click("#dmmfav");
+  const dmmQueryPage = await context.newPage();
+  await dmmQueryPage.goto(
+    "https://book.dmm.co.jp/search/?searchstr=%E9%A2%A8%E6%99%AF+%E7%A9%BA&service=ebook&n1=DMM_Q_SECRET#DMM_Q_FRAG",
+  );
+  await dmmQueryPage.waitForSelector("#dmmSearchImg", { timeout: 10000 });
+  await dmmQueryPage.fill("#dmmSearchInput", "FORM_TYPED_DMM");
+  await dmmQueryPage.fill("#dmmSearchNotes", "TEXTAREA_TYPED_DMM");
+  await dmmQueryPage.click("#dmmSearchImg");
+  await sleep(600);
+  check("DMM検索(クエリ): search_term を取得", received[0]?.search_term === "風景 空", JSON.stringify(received));
+  check(
+    "DMM検索(クエリ): item.url は searchstr パラメータのみ保持",
+    received[0]?.item?.url === "https://book.dmm.co.jp/search/?searchstr=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+    String(received[0]?.item?.url),
+  );
+  const dmmQueryDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(DMMクエリ検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["service=ebook", "n1=", "DMM_Q_SECRET", "DMM_Q_FRAG", "DMMIMG_SECRET", "DMMIMG_FRAG", "FORM_SECRET_DMM", "FORM_TYPED_DMM", "TEXTAREA_SECRET_DMM", "TEXTAREA_TYPED_DMM"]
+      .some((secret) => dmmQueryDump.includes(secret)),
+    dmmQueryDump,
+  );
+  await dmmQueryPage.close();
+
+  // 2) DMM パス形式（www.dmm.co.jp/dc/doujin/-/search/=/searchstr=.../）
+  clearReceived();
+  const dmmPathPage = await context.newPage();
+  await dmmPathPage.goto(
+    "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=%E5%90%8C%E4%BA%BA%20CG/sort=ranking/?utm_source=DMM_PATH_Q_SECRET#DMM_PATH_FRAG",
+  );
+  await dmmPathPage.waitForSelector("#dmmSearchImg", { timeout: 10000 });
+  await dmmPathPage.fill("#dmmSearchInput", "FORM_TYPED_DMM_PATH");
+  await dmmPathPage.click("#dmmSearchImg");
+  await sleep(600);
+  check("DMM検索(パス): search_term を取得", received[0]?.search_term === "同人 CG", JSON.stringify(received));
+  check(
+    "DMM検索(パス): item.url はクエリ・フラグメントを除去してパスを保持",
+    received[0]?.item?.url === "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=%E5%90%8C%E4%BA%BA%20CG/sort=ranking/",
+    String(received[0]?.item?.url),
+  );
+  const dmmPathDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(DMMパス検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["utm_source", "DMM_PATH_Q_SECRET", "DMM_PATH_FRAG", "DMMIMG_SECRET", "FORM_SECRET_DMM", "FORM_TYPED_DMM_PATH"]
+      .some((secret) => dmmPathDump.includes(secret)),
+    dmmPathDump,
+  );
+  // DMM 非検索ページ（詳細ページ）では searchstr を収集・保持しない
+  clearReceived();
+  await dmmPathPage.goto("https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123/?searchstr=DMM_DETAIL_NOT_SEARCH&token=DMM_DETAIL_SECRET#FRAG");
+  await dmmPathPage.waitForSelector("#dmmfav", { timeout: 10000 });
+  await dmmPathPage.click("#dmmfav");
   await sleep(600);
   check(
-    "プライバシー回帰(対象外サイト): DMM 検索クエリは第1段で送らない",
+    "プライバシー回帰(DMM詳細): 非検索パスでは search_term を送らずクエリも除去",
     received.length === 1 &&
       received[0]?.search_term === undefined &&
-      !["DMM_PHASE2_ONLY", "DMM_Q_SECRET"].some((s) => JSON.stringify(received).includes(s)),
+      !["DMM_DETAIL_NOT_SEARCH", "DMM_DETAIL_SECRET"].some((s) => JSON.stringify(received).includes(s)),
     JSON.stringify(received),
   );
-  await dmmSearchPage.close();
+  await dmmPathPage.close();
 
-  // background 直接経路での資格情報・非検索クエリ・フラグメント除去回帰
+  // 3) DLsite パス形式（www.dlsite.com/maniax/fsr/=/.../keyword/.../）
+  clearReceived();
+  const dlsiteSearchPage = await context.newPage();
+  await dlsiteSearchPage.goto(
+    "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/%E9%A2%A8%E6%99%AF%20%E7%A9%BA/order/trend/from/fs.header?utm_source=DL_Q_SECRET#DL_FRAG",
+  );
+  await dlsiteSearchPage.waitForSelector("#dlsiteSearchImg", { timeout: 10000 });
+  await dlsiteSearchPage.fill("#dlsiteSearchInput", "FORM_TYPED_DLSITE");
+  await dlsiteSearchPage.fill("#dlsiteSearchNotes", "TEXTAREA_TYPED_DLSITE");
+  await dlsiteSearchPage.click("#dlsiteSearchImg");
+  await sleep(600);
+  check("DLsite検索: search_term を取得", received[0]?.search_term === "風景 空", JSON.stringify(received));
+  check(
+    "DLsite検索: item.url はクエリ・フラグメントを除去してパスを保持",
+    received[0]?.item?.url === "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/%E9%A2%A8%E6%99%AF%20%E7%A9%BA/order/trend/from/fs.header",
+    String(received[0]?.item?.url),
+  );
+  const dlsiteSearchDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(DLsite検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["utm_source", "DL_Q_SECRET", "DL_FRAG", "DLIMG_SECRET", "DLIMG_FRAG", "FORM_SECRET_DLSITE", "FORM_TYPED_DLSITE", "TEXTAREA_SECRET_DLSITE", "TEXTAREA_TYPED_DLSITE"]
+      .some((secret) => dlsiteSearchDump.includes(secret)),
+    dlsiteSearchDump,
+  );
+  // DLsite 未確定のクエリ形式（?keyword=）および非検索詳細ページでは収集・保持しない
+  clearReceived();
+  await dlsiteSearchPage.goto("https://www.dlsite.com/home/fsr/?keyword=DL_QUERY_UNVERIFIED&token=DL_Q_SECRET2");
+  await dlsiteSearchPage.waitForSelector("#dlsiteSearchImg", { timeout: 10000 });
+  await dlsiteSearchPage.click("#dlsiteSearchImg");
+  await sleep(600);
+  check(
+    "プライバシー回帰(DLsite未確定クエリ): ?keyword= は収集せずクエリ除去",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      received[0]?.item?.url === "https://www.dlsite.com/home/fsr/" &&
+      !["DL_QUERY_UNVERIFIED", "DL_Q_SECRET2"].some((s) => JSON.stringify(received).includes(s)),
+    JSON.stringify(received),
+  );
+  clearReceived();
+  await dlsiteSearchPage.goto("https://www.dlsite.com/maniax/work/=/product_id/RJ123.html?keyword=DL_DETAIL_NOT_SEARCH&token=DL_DETAIL_SECRET");
+  await dlsiteSearchPage.waitForSelector("#dlfav", { timeout: 10000 });
+  await dlsiteSearchPage.click("#dlfav");
+  await sleep(600);
+  check(
+    "プライバシー回帰(DLsite詳細): 非検索パスでは search_term を送らずクエリも除去",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      !["DL_DETAIL_NOT_SEARCH", "DL_DETAIL_SECRET"].some((s) => JSON.stringify(received).includes(s)),
+    JSON.stringify(received),
+  );
+  await dlsiteSearchPage.close();
+
+  // 4) Melonbooks クエリ形式（www.melonbooks.co.jp/search/search.php?mode=search&name=...）
+  clearReceived();
+  const melonSearchPage = await context.newPage();
+  await melonSearchPage.goto(
+    "https://www.melonbooks.co.jp/search/search.php?mode=search&name=%E9%A2%A8%E6%99%AF+%E7%A9%BA&text_type=all&category_id=0&token=MB_Q_SECRET#MB_FRAG",
+  );
+  await melonSearchPage.waitForSelector("#melonSearchImg", { timeout: 10000 });
+  await melonSearchPage.fill("#melonSearchInput", "FORM_TYPED_MELON");
+  await melonSearchPage.fill("#melonSearchNotes", "TEXTAREA_TYPED_MELON");
+  await melonSearchPage.click("#melonSearchImg");
+  await sleep(600);
+  check("Melonbooks検索: search_term を取得", received[0]?.search_term === "風景 空", JSON.stringify(received));
+  check(
+    "Melonbooks検索: item.url は name パラメータのみ保持",
+    received[0]?.item?.url === "https://www.melonbooks.co.jp/search/search.php?name=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+    String(received[0]?.item?.url),
+  );
+  const melonSearchDump = JSON.stringify(received);
+  check(
+    "プライバシー回帰(Melonbooks検索): 非検索クエリ・フラグメント・フォーム値を送らない",
+    !["mode=search", "text_type", "category_id", "MB_Q_SECRET", "MB_FRAG", "MBIMG_SECRET", "MBIMG_FRAG", "FORM_SECRET_MELON", "FORM_TYPED_MELON", "TEXTAREA_SECRET_MELON", "TEXTAREA_TYPED_MELON"]
+      .some((secret) => melonSearchDump.includes(secret)),
+    melonSearchDump,
+  );
+  // Melonbooks 旧推定パス（/search_list.php）では収集・保持しない
+  clearReceived();
+  await melonSearchPage.goto("https://www.melonbooks.co.jp/search_list.php?search_list[search_word]=MB_OLD_ESTIMATE&token=MB_OLD_SECRET");
+  await melonSearchPage.waitForSelector("#fav", { timeout: 10000 });
+  await melonSearchPage.click("#fav");
+  await sleep(600);
+  check(
+    "プライバシー回帰(Melonbooks旧推定パス): /search_list.php では収集せずクエリ除去",
+    received.length === 1 &&
+      received[0]?.search_term === undefined &&
+      !["MB_OLD_ESTIMATE", "MB_OLD_SECRET"].some((s) => JSON.stringify(received).includes(s)),
+    JSON.stringify(received),
+  );
+  await melonSearchPage.close();
+
+  // background 直接経路での資格情報・非検索クエリ・フラグメント除去回帰（第1段 + 第2段3サイト）
   clearReceived();
   await worker.evaluate(async () => {
+    const longTerm = "あ".repeat(220);
     await postEvent({
       action: "click",
       source: "x",
@@ -1119,16 +1420,66 @@ try {
       ],
       metadata: { via: "context_menu" },
     });
+    await postEvent({
+      action: "click",
+      source: "dmm",
+      item: {
+        type: "image",
+        id: null,
+        url: `https://uDmm:pDmm@www.dmm.co.jp/search/=/searchstr=${encodeURIComponent(longTerm)}/sort=ranking/?auth=DMM_CRED_Q#DMM_CRED_F`,
+        title: "",
+      },
+      images: [{ url: "https://uDmm2:pDmm2@pics.dmm.co.jp/a.jpg?token=DMM_IMG_CRED#F" }],
+      metadata: { via: "context_menu" },
+    });
+    await postEvent({
+      action: "click",
+      source: "dlsite",
+      item: {
+        type: "image",
+        id: null,
+        url: `https://uDl:pDl@www.dlsite.com/maniax/fsr/=/keyword/${encodeURIComponent(longTerm)}/order/trend/?auth=DL_CRED_Q#DL_CRED_F`,
+        title: "",
+      },
+      images: [{ url: "https://uDl2:pDl2@img.dlsite.jp/a.jpg?token=DL_IMG_CRED#F" }],
+      metadata: { via: "context_menu" },
+    });
+    await postEvent({
+      action: "click",
+      source: "melonbooks",
+      item: {
+        type: "image",
+        id: null,
+        url: `https://uMb:pMb@www.melonbooks.co.jp/search/search.php?mode=search&name=${encodeURIComponent(longTerm)}&auth=MB_CRED_Q#MB_CRED_F`,
+        title: "",
+      },
+      images: [{ url: "https://uMb2:pMb2@melonbooks.akamaized.net/a.jpg?token=MB_IMG_CRED#F" }],
+      metadata: { via: "context_menu" },
+    });
   });
-  await sleep(500);
+  await sleep(700);
   const credDump = JSON.stringify(received);
+  const expected200 = "あ".repeat(200);
+  const credX = received.find((e) => e.source === "x");
+  const credDmm = received.find((e) => e.source === "dmm");
+  const credDl = received.find((e) => e.source === "dlsite");
+  const credMb = received.find((e) => e.source === "melonbooks");
   check(
-    "プライバシー回帰(資格情報): background が item/image URL から資格情報・非検索クエリ・フラグメントを除去",
-    received.length === 1 &&
-      received[0]?.search_term === "cat" &&
-      received[0]?.item?.url === "https://x.com/search?q=cat" &&
-      received[0]?.images?.[0]?.url === "https://pbs.twimg.com/media/CREDIMG" &&
-      !["userA", "secretPw", "userB", "imgPw", "CRED_Q_SECRET", "CRED_FRAG", "CRED_IMG_SECRET", "CRED_IMG_FRAG"]
+    "プライバシー回帰(資格情報・上限200字): background が第1段・第2段全サイトで資格情報・非検索クエリ・フラグメントを除去し200字上限を適用",
+    received.length === 4 &&
+      credX?.search_term === "cat" &&
+      credX?.item?.url === "https://x.com/search?q=cat" &&
+      credX?.images?.[0]?.url === "https://pbs.twimg.com/media/CREDIMG" &&
+      credDmm?.search_term === expected200 &&
+      credDmm?.item?.url === `https://www.dmm.co.jp/search/=/searchstr=${encodeURIComponent(expected200)}/sort=ranking/` &&
+      credDmm?.images?.[0]?.url === "https://pics.dmm.co.jp/a.jpg" &&
+      credDl?.search_term === expected200 &&
+      credDl?.item?.url === `https://www.dlsite.com/maniax/fsr/=/keyword/${encodeURIComponent(expected200)}/order/trend/` &&
+      credDl?.images?.[0]?.url === "https://img.dlsite.jp/a.jpg" &&
+      credMb?.search_term === expected200 &&
+      credMb?.item?.url === `https://www.melonbooks.co.jp/search/search.php?name=${encodeURIComponent(expected200)}` &&
+      credMb?.images?.[0]?.url === "https://melonbooks.akamaized.net/a.jpg" &&
+      !["userA", "secretPw", "userB", "imgPw", "uDmm", "pDmm", "uDl", "pDl", "uMb", "pMb", "CRED_Q_SECRET", "CRED_FRAG", "CRED_IMG_SECRET", "DMM_CRED_Q", "DMM_CRED_F", "DMM_IMG_CRED", "DL_CRED_Q", "DL_CRED_F", "DL_IMG_CRED", "MB_CRED_Q", "MB_CRED_F", "MB_IMG_CRED"]
         .some((secret) => credDump.includes(secret)),
     credDump,
   );
@@ -1232,9 +1583,16 @@ try {
   await samplePage.goto("https://x.com/home");
   await samplePage.waitForSelector(".sample", { timeout: 10000 });
   await samplePage.waitForFunction(() => [...document.images].every((img) => img.complete));
-  await sleep(6000);
+  await sleep(2200);
+  check(
+    "サンプル: 可視継続中は1秒経過だけで送信しない",
+    received.filter((e) => e.metadata?.via === "sample").length === 0,
+    JSON.stringify(received).slice(0, 300),
+  );
+  await samplePage.evaluate(() => window.scrollTo(0, 2400));
+  await sleep(800);
   const samples = received.filter((e) => e.metadata?.via === "sample");
-  check("サンプル: ON で1件選ばれる", samples.length >= 1, JSON.stringify(received).slice(0, 300));
+  check("サンプル: ON で画面外離脱後に1件選ばれる", samples.length >= 1, JSON.stringify(received).slice(0, 300));
   if (samples.length) {
     check(
       "サンプル: メタデータに範囲と上限がある",
@@ -1242,7 +1600,11 @@ try {
         typeof samples[0].metadata?.sample?.selected === "number",
       JSON.stringify(samples[0].metadata),
     );
-    check("サンプル: dwell_seconds がある", typeof samples[0].dwell_seconds === "number" && samples[0].dwell_seconds >= 0, String(samples[0].dwell_seconds));
+    check(
+      "サンプル: dwell_seconds が実測値（1.5秒以上）になる",
+      typeof samples[0].dwell_seconds === "number" && samples[0].dwell_seconds >= 1.5 && samples[0].dwell_seconds <= 300,
+      String(samples[0].dwell_seconds),
+    );
     check("サンプル: sampling 集計が昇格", samples[0].sampling?.selected >= 1, JSON.stringify(samples[0].sampling));
   }
   await samplePage.close();
@@ -1500,6 +1862,21 @@ try {
     "診断: 完全版はクリップボードに書かない",
     full === "" || full === report,
     `copied=${full.length} chars`,
+  );
+  const diagRedactedUrls = await reportPage.evaluate(() => ({
+    dlsite: redactUrl("https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/SECRET_DL_DIAG/order/trend/?utm=1#f"),
+    dmmPath: redactUrl("https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=SECRET_DMM_DIAG/sort=ranking/?utm=1"),
+    dmmQuery: redactUrl("https://book.dmm.co.jp/search/?searchstr=SECRET_DMM_Q_DIAG"),
+    melon: redactUrl("https://www.melonbooks.co.jp/search/search.php?mode=search&name=SECRET_MB_DIAG"),
+  }));
+  check(
+    "診断(プライバシー回帰): popup redactUrl が第2段のパス・クエリ検索語をすべて赤化",
+    diagRedactedUrls.dlsite === "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/{search_term}/order/trend/" &&
+      diagRedactedUrls.dmmPath === "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr={search_term}/sort=ranking/" &&
+      diagRedactedUrls.dmmQuery === "https://book.dmm.co.jp/search/" &&
+      diagRedactedUrls.melon === "https://www.melonbooks.co.jp/search/search.php" &&
+      !JSON.stringify(diagRedactedUrls).includes("SECRET_"),
+    JSON.stringify(diagRedactedUrls),
   );
   await reportPage.close();
 

@@ -8,6 +8,33 @@ function clip(value, limit = 300) {
   return String(value || "").replace(/\s+/g, " ").trim().slice(0, limit);
 }
 
+function sourceForHost(host) {
+  const map = globalThis.ATELIER_SOURCE_BY_HOST || {};
+  host = String(host || "").toLowerCase();
+  if (map[host]) return map[host];
+  for (const [domain, source] of Object.entries(map)) {
+    if (host.endsWith("." + domain)) return source;
+  }
+  return "";
+}
+
+function redactPathSearchTerms(pathname, host) {
+  const cfg = (globalThis.ATELIER_SITES || {})[sourceForHost(host)];
+  const patterns = Array.isArray(cfg?.search?.pathTermPatterns) ? cfg.search.pathTermPatterns : [];
+  for (const pattern of patterns) {
+    if (typeof pattern !== "string" || !pattern) continue;
+    try {
+      const m = new RegExp(pattern, "d").exec(pathname);
+      if (m && m[1] !== undefined && m.indices && m.indices[1]) {
+        return `${pathname.slice(0, m.indices[1][0])}{search_term}${pathname.slice(m.indices[1][1])}`;
+      }
+    } catch {
+      /* ignore invalid pattern */
+    }
+  }
+  return pathname;
+}
+
 function redactUrl(value) {
   if (!value) return "";
   if (!/^https?:/i.test(String(value))) return "[url]";
@@ -15,7 +42,7 @@ function redactUrl(value) {
     const url = new URL(value);
     url.search = "";
     url.hash = "";
-    let path = url.pathname;
+    let path = redactPathSearchTerms(url.pathname, url.hostname);
     if (url.hostname.endsWith("x.com") || url.hostname.endsWith("twitter.com")) {
       path = path.replace(/^\/[^/]+\/status\/\d+/, "/{user}/status/{id}");
       const knownRoutes = new Set(["", "/", "/home", "/explore", "/notifications", "/messages", "/settings", "/i", "/search", "/compose", "/login", "/signup", "/logout"]);

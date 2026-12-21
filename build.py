@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
@@ -26,6 +28,36 @@ FORBIDDEN_SITE_IDS = {"other", "folder"}
 # 全サイト権限相当のマッチパターンは拒否する
 FORBIDDEN_MATCHES = {"<all_urls>", "*://*/*", "*://*"}
 ALLOWED_MATCH_SCHEMES = {"*", "http", "https", "file", "ftp", "urn"}
+EXACT_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$"
+)
+LOCAL_COLLECTOR_HOST_PERMISSION = "http://127.0.0.1:8765/*"
+
+
+def valid_image_fetch_host(host: str) -> bool:
+    if not isinstance(host, str):
+        return False
+    h = host.strip().lower()
+    if not h or h != host or "*" in h or h in ("localhost",):
+        return False
+    if h.startswith("127."):
+        return False
+    return bool(EXACT_HOST_RE.match(h))
+
+
+def valid_https_referer(value: str) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    parsed = urlparse(value)
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and valid_image_fetch_host(parsed.hostname.lower())
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+    )
 
 
 def valid_match(match: str) -> bool:
@@ -109,6 +141,11 @@ def load_sites() -> dict:
         for field in ("bodySelector", "authorSelector", "authorIdPattern", "originalUrlPattern"):
             if field in cfg and not isinstance(cfg.get(field), str):
                 raise SystemExit(f"{site_id}: {field} must be a string")
+        for field in ("authorIdSelectors", "authorIdExclude"):
+            if field in cfg:
+                vals = cfg.get(field)
+                if not isinstance(vals, list) or not all(isinstance(x, str) and x for x in vals):
+                    raise SystemExit(f"{site_id}: {field} must be an array of non-empty strings")
         sp = cfg.get("surfacePatterns")
         if sp is not None:
             if not isinstance(sp, list):
@@ -140,11 +177,29 @@ def load_sites() -> dict:
                     f"{site_id}: search.resultPathPatterns must be a non-empty array of strings"
                 )
             qp = search.get("queryParam")
-            if not isinstance(qp, str) or not qp:
-                raise SystemExit(f"{site_id}: search.queryParam must be a non-empty string")
+            if qp is not None and (not isinstance(qp, str) or not qp):
+                raise SystemExit(f"{site_id}: search.queryParam must be a non-empty string or null")
+            ptp = search.get("pathTermPatterns", [])
+            if not isinstance(ptp, list) or not all(isinstance(x, str) and x for x in ptp):
+                raise SystemExit(
+                    f"{site_id}: search.pathTermPatterns must be an array of non-empty strings"
+                )
+            if qp is None and not ptp:
+                raise SystemExit(f"{site_id}: search needs queryParam or pathTermPatterns")
             ds = search.get("displaySelectors", [])
             if not isinstance(ds, list) or not all(isinstance(x, str) for x in ds):
                 raise SystemExit(f"{site_id}: search.displaySelectors must be an array of strings")
+        if "imageFetchHosts" in cfg:
+            ifh = cfg.get("imageFetchHosts")
+            if not isinstance(ifh, list) or not ifh or not all(valid_image_fetch_host(x) for x in ifh):
+                raise SystemExit(
+                    f"{site_id}: imageFetchHosts must be a non-empty array of exact public hostnames"
+                )
+        if "imageFetchReferer" in cfg:
+            if not valid_https_referer(cfg.get("imageFetchReferer")):
+                raise SystemExit(
+                    f"{site_id}: imageFetchReferer must be a clean https URL"
+                )
     return sites
 
 
@@ -189,13 +244,19 @@ def build(browser: str, sites: dict, version: str) -> Path:
     (out / "sites.generated.js").write_text(generated, encoding="utf-8")
 
     matches = []
+    host_permissions = [LOCAL_COLLECTOR_HOST_PERMISSION]
     for cfg in sites.values():
         for match in cfg["matches"]:
             if match not in matches:
                 matches.append(match)
+        for host in cfg.get("imageFetchHosts", []):
+            perm = f"https://{host}/*"
+            if perm not in host_permissions:
+                host_permissions.append(perm)
 
     manifest = json.loads((ROOT / f"manifest.{browser}.json").read_text(encoding="utf-8"))
     manifest["version"] = version
+    manifest["host_permissions"] = host_permissions
     manifest["content_scripts"] = [
         {
             "matches": matches,

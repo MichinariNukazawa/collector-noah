@@ -167,6 +167,99 @@ class CollectorPrivacyTest(unittest.TestCase):
         self.assertNotIn("SECRET_SEARCH_TERM", inv_raw)
         self.assertNotIn("SECRET_Q", inv_raw)
 
+    def test_phase2_search_terms_excluded_from_diagnostics_and_inventory(self) -> None:
+        cases = [
+            (
+                "priv-dmm-q",
+                "dmm",
+                "https://alice:pw@book.dmm.co.jp/search/?searchstr=SECRET_DMM_Q&service=ebook&n1=SECRET_NONSEARCH#FRAG_DMM",
+                "https://book.dmm.co.jp/search/?searchstr=SECRET_DMM_Q",
+                "https://book.dmm.co.jp/search/",
+                "SECRET_DMM_Q",
+                "https://bob:pw@pics.dmm.co.jp/digital/book/a.jpg?token=IMG_DMM_SECRET",
+            ),
+            (
+                "priv-dmm-path",
+                "dmm",
+                "https://alice:pw@www.dmm.co.jp/dc/doujin/-/search/=/searchstr=SECRET_DMM_PATH/sort=ranking/?token=SECRET_NONSEARCH#FRAG_DMM2",
+                "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=SECRET_DMM_PATH/sort=ranking/",
+                "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr={search_term}/sort=ranking/",
+                "SECRET_DMM_PATH",
+                "https://bob:pw@pics.dmm.co.jp/digital/doujin/b.jpg?token=IMG_DMM_SECRET2",
+            ),
+            (
+                "priv-dlsite-path",
+                "dlsite",
+                "https://alice:pw@www.dlsite.com/maniax/fsr/=/language/jp/keyword/SECRET_DLSITE_PATH/order/trend/?utm=SECRET_NONSEARCH#FRAG_DL",
+                "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/SECRET_DLSITE_PATH/order/trend/",
+                "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/{search_term}/order/trend/",
+                "SECRET_DLSITE_PATH",
+                "https://bob:pw@img.dlsite.jp/modpub/images2/work/doujin/RJ123.jpg?token=IMG_DL_SECRET",
+            ),
+            (
+                "priv-melon-q",
+                "melonbooks",
+                "https://alice:pw@www.melonbooks.co.jp/search/search.php?mode=search&name=SECRET_MELON_Q&category_id=0&token=SECRET_NONSEARCH#FRAG_MB",
+                "https://www.melonbooks.co.jp/search/search.php?name=SECRET_MELON_Q",
+                "https://www.melonbooks.co.jp/search/search.php",
+                "SECRET_MELON_Q",
+                "https://bob:pw@melonbooks.akamaized.net/item/999.jpg?token=IMG_MB_SECRET",
+            ),
+        ]
+        for event_id, source, raw_url, expected_url, expected_diag_url, secret_term, img_url in cases:
+            event = {
+                "schema": 3,
+                "id": event_id,
+                "source": source,
+                "action": "click",
+                "item": {"type": "image", "id": None, "url": raw_url},
+                "images": [{"url": img_url}],
+                "search_term": secret_term,
+            }
+            stored = self.collector.handle_event(event, "127.0.0.1")
+            self.assertEqual(stored["item"]["url"], expected_url, event_id)
+            self.assertEqual(stored["search_term"], secret_term, event_id)
+
+            diag_raw = json.dumps(self.collector.diagnostics(), ensure_ascii=False)
+            self.assertNotIn(secret_term, diag_raw, event_id)
+            self.assertNotIn("SECRET_NONSEARCH", diag_raw, event_id)
+            self.assertNotIn("alice:pw", diag_raw, event_id)
+            self.assertEqual(
+                self.collector.diagnostics()["recent"][-1]["item"]["url"],
+                expected_diag_url,
+                event_id,
+            )
+
+            inv = self.collector.handle_inventory(
+                {"url": raw_url, "site": source, "source": source, "controls": []},
+                "127.0.0.1",
+            )
+            self.assertEqual(inv["url"], expected_diag_url, event_id)
+
+        events_raw = self.collector.events_path.read_text(encoding="utf-8")
+        for forbidden in (
+            "alice:pw",
+            "bob:pw",
+            "SECRET_NONSEARCH",
+            "FRAG_DMM",
+            "FRAG_DL",
+            "FRAG_MB",
+            "IMG_DMM_SECRET",
+            "IMG_DL_SECRET",
+            "IMG_MB_SECRET",
+        ):
+            self.assertNotIn(forbidden, events_raw)
+
+        inv_raw = self.collector.inventory_path.read_text(encoding="utf-8")
+        for forbidden in (
+            "SECRET_DMM_Q",
+            "SECRET_DMM_PATH",
+            "SECRET_DLSITE_PATH",
+            "SECRET_MELON_Q",
+            "SECRET_NONSEARCH",
+        ):
+            self.assertNotIn(forbidden, inv_raw)
+
     def test_diagnostics_includes_disk_without_leaking_paths_or_token(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.collector = self.collector  # type: ignore[attr-defined]

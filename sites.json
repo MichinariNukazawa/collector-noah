@@ -2,6 +2,7 @@
   "x": {
     "label": "X",
     "hosts": ["x.com", "twitter.com", "pbs.twimg.com"],
+    "imageFetchHosts": ["pbs.twimg.com"],
     "matches": ["*://x.com/*", "*://twitter.com/*"],
     "surfacePatterns": [
       { "pattern": "^/home$", "surface": "timeline" },
@@ -36,7 +37,39 @@
     "tagSelectors": [".tag"],
     "bodySelector": "article p",
     "authorSelector": ".author-name",
-    "authorIdPattern": "x\\.com/([A-Za-z0-9_]+)",
+    "authorIdSelectors": [
+      "[data-testid=\"User-Name\"] a[href]",
+      "a[href*=\"/status/\"]"
+    ],
+    "authorIdPattern": "^https?://(?:[^/]+\\.)?(?:x|twitter)\\.com/([A-Za-z0-9_]+)(?:/|$|\\?|#)",
+    "authorIdExclude": [
+      "home",
+      "i",
+      "search",
+      "explore",
+      "notifications",
+      "messages",
+      "bookmarks",
+      "compose",
+      "settings",
+      "hashtag",
+      "login",
+      "signup",
+      "logout",
+      "intent",
+      "share",
+      "tos",
+      "privacy",
+      "account",
+      "oauth",
+      "sessions",
+      "status",
+      "statuses",
+      "lists",
+      "communities",
+      "who_to_follow",
+      "direct_messages"
+    ],
     "comment": {
       "submitSelectors": ["[data-testid=\"tweetButton\"]"],
       "resultSelectors": [".own-comment"],
@@ -52,6 +85,8 @@
   "pixiv": {
     "label": "Pixiv",
     "hosts": ["pixiv.net", "i.pximg.net"],
+    "imageFetchHosts": ["i.pximg.net"],
+    "imageFetchReferer": "https://www.pixiv.net/",
     "matches": ["*://www.pixiv.net/*"],
     "pageApi": "pixiv",
     "imageSize": "regular",
@@ -98,6 +133,7 @@
   "danbooru": {
     "label": "Danbooru",
     "hosts": ["danbooru.donmai.us", "cdn.donmai.us"],
+    "imageFetchHosts": ["cdn.donmai.us"],
     "matches": ["*://danbooru.donmai.us/*"],
     "search": {
       "resultPathPatterns": ["^/posts/?$"],
@@ -126,7 +162,19 @@
   "dmm": {
     "label": "DMM / FANZA",
     "hosts": ["dmm.co.jp", "pics.dmm.co.jp"],
+    "imageFetchHosts": ["pics.dmm.co.jp", "doujin-assets.dmm.co.jp"],
     "matches": ["*://*.dmm.co.jp/*"],
+    "search": {
+      "resultPathPatterns": [
+        "^/search(?:/|$)",
+        "/-/search(?:/|$)"
+      ],
+      "queryParam": "searchstr",
+      "pathTermPatterns": [
+        "(?:^|/-)/search/=/(?:[^/]+/)*searchstr=([^/]+)(?:/|$)"
+      ],
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "save",
@@ -145,7 +193,16 @@
   "dlsite": {
     "label": "DLsite",
     "hosts": ["dlsite.com", "www.dlsite.com", "img.dlsite.jp"],
+    "imageFetchHosts": ["img.dlsite.jp"],
     "matches": ["*://www.dlsite.com/*"],
+    "search": {
+      "resultPathPatterns": ["^/[^/]+/fsr(?:/|$)"],
+      "queryParam": null,
+      "pathTermPatterns": [
+        "^/[^/]+/fsr/=/(?:[^/]+/)*keyword/([^/]+)(?:/|$)"
+      ],
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "save",
@@ -168,7 +225,13 @@
   "melonbooks": {
     "label": "Melonbooks",
     "hosts": ["melonbooks.co.jp", "melonbooks.akamaized.net"],
+    "imageFetchHosts": ["melonbooks.akamaized.net"],
     "matches": ["*://*.melonbooks.co.jp/*"],
+    "search": {
+      "resultPathPatterns": ["^/search/search\\.php$"],
+      "queryParam": "name",
+      "displaySelectors": []
+    },
     "actions": [
       {
         "action": "follow",

@@ -9,6 +9,7 @@ import stat
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -680,6 +681,51 @@ class SchemaV3Test(_PublicDnsMixin, unittest.TestCase):
         stored = self._run(payload)
         self.assertNotIn("gaps", stored)
 
+    def test_x_reserved_author_ids_are_dropped(self) -> None:
+        reserved_samples = (
+            "home",
+            "Home",
+            "i",
+            "search",
+            "SEARCH",
+            "explore",
+            "notifications",
+            "messages",
+            "bookmarks",
+            "compose",
+            "settings",
+            "hashtag",
+        )
+        for idx, bad_id in enumerate(reserved_samples):
+            for source in ("x", "twitter"):
+                payload = _v3_event()
+                payload["id"] = f"reserved-{source}-{idx}"
+                payload["source"] = source
+                payload["item"]["author"] = {"id": bad_id}
+                stored = self._run(payload)
+                self.assertNotIn("author", stored["item"], (source, bad_id))
+
+        # Keep author.name when only author.id is a reserved path.
+        payload_with_name = _v3_event()
+        payload_with_name["id"] = "reserved-keep-name"
+        payload_with_name["item"]["author"] = {"name": "Real Display", "id": "home"}
+        stored_name = self._run(payload_with_name)
+        self.assertEqual(stored_name["item"].get("author"), {"name": "Real Display"})
+
+        # Non-reserved X handles and non-X sources are preserved.
+        payload_valid = _v3_event()
+        payload_valid["id"] = "valid-x-author"
+        payload_valid["item"]["author"] = {"id": "artist_01"}
+        stored_valid = self._run(payload_valid)
+        self.assertEqual(stored_valid["item"].get("author"), {"id": "artist_01"})
+
+        payload_pixiv = _v3_event()
+        payload_pixiv["id"] = "pixiv-author"
+        payload_pixiv["source"] = "pixiv"
+        payload_pixiv["item"]["author"] = {"id": "12345"}
+        stored_pixiv = self._run(payload_pixiv)
+        self.assertEqual(stored_pixiv["item"].get("author"), {"id": "12345"})
+
 
 class CanonicalUrlTest(unittest.TestCase):
     def test_userinfo_removed(self) -> None:
@@ -690,6 +736,16 @@ class CanonicalUrlTest(unittest.TestCase):
         self.assertEqual(
             canonical_url("http://user@example.com:8080/path?q=1#frag"),
             "http://example.com:8080/path",
+        )
+
+    def test_x_status_url_is_canonicalized_as_specified(self) -> None:
+        self.assertEqual(
+            canonical_url("https://x.com/artist_handle/status/1234567890123456789?s=20#top"),
+            "https://x.com/{user}/status/{id}",
+        )
+        self.assertEqual(
+            canonical_url("https://twitter.com/artist_handle/status/1234567890123456789/photo/1"),
+            "https://twitter.com/{user}/status/{id}/photo/1",
         )
 
     def test_search_query_exception_for_phase1_sites(self) -> None:
@@ -706,11 +762,61 @@ class CanonicalUrlTest(unittest.TestCase):
             "https://danbooru.donmai.us/posts?tags=1girl+solo",
         )
 
+    def test_search_query_exception_for_phase2_sites(self) -> None:
+        # DMM: query-param form (book.dmm.co.jp / www.dmm.co.jp/search/?searchstr=...)
+        self.assertEqual(
+            canonical_url("https://user:pass@book.dmm.co.jp/search/?searchstr=%E9%A2%A8%E6%99%AF+%E7%A9%BA&service=ebook&n1=secret#frag"),
+            "https://book.dmm.co.jp/search/?searchstr=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dmm.co.jp/search/?category=mono&searchstr=cat&redirect=1&secret=1"),
+            "https://www.dmm.co.jp/search/?searchstr=cat",
+        )
+        # DMM: path-segment form (www.dmm.co.jp/search/=/searchstr=... & /-/search/=/searchstr=...)
+        self.assertEqual(
+            canonical_url("https://user:pass@www.dmm.co.jp/search/=/searchstr=%E9%A2%A8%E6%99%AF%20%E7%A9%BA/sort=ranking/?token=secret#frag"),
+            "https://www.dmm.co.jp/search/=/searchstr=%E9%A2%A8%E6%99%AF%20%E7%A9%BA/sort=ranking/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=2026/limit=100/?secret=1#frag"),
+            "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=2026/limit=100/",
+        )
+        # DLsite: path-segment form (/fsr/=/.../keyword/<term>/...)
+        self.assertEqual(
+            canonical_url("https://user:pass@www.dlsite.com/maniax/fsr/=/language/jp/keyword/%E9%A2%A8%E6%99%AF%20%E7%A9%BA/order/trend/from/fs.header?utm=secret#frag"),
+            "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/%E9%A2%A8%E6%99%AF%20%E7%A9%BA/order/trend/from/fs.header",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dlsite.com/home/fsr/=/keyword/2026/from/100/?utm=secret"),
+            "https://www.dlsite.com/home/fsr/=/keyword/2026/from/{id}/",
+        )
+        # Melonbooks: query-param form (/search/search.php?name=...)
+        self.assertEqual(
+            canonical_url("https://user:pass@www.melonbooks.co.jp/search/search.php?mode=search&name=%E9%A2%A8%E6%99%AF+%E7%A9%BA&text_type=all&token=secret#frag"),
+            "https://www.melonbooks.co.jp/search/search.php?name=%E9%A2%A8%E6%99%AF+%E7%A9%BA",
+        )
+
     def test_search_query_truncated_and_normalized(self) -> None:
         raw = "  " + ("a" * 120) + "   " + ("b" * 120) + "  "
         out = canonical_url(f"https://x.com/search?q={raw}&secret=1")
         expected_term = ("a" * 120) + " " + ("b" * 79)
         self.assertEqual(out, f"https://x.com/search?q={expected_term.replace(' ', '+')}")
+
+        # Path-embedded search terms are also normalized and truncated to 200 chars.
+        out_dl = canonical_url(
+            f"https://www.dlsite.com/maniax/fsr/=/keyword/{urllib.parse.quote(raw, safe='')}/order/trend/?secret=1"
+        )
+        self.assertEqual(
+            out_dl,
+            f"https://www.dlsite.com/maniax/fsr/=/keyword/{urllib.parse.quote(expected_term, safe='')}/order/trend/",
+        )
+        out_dmm = canonical_url(
+            f"https://www.dmm.co.jp/search/=/searchstr={urllib.parse.quote(raw, safe='')}/sort=ranking/?secret=1"
+        )
+        self.assertEqual(
+            out_dmm,
+            f"https://www.dmm.co.jp/search/=/searchstr={urllib.parse.quote(expected_term, safe='')}/sort=ranking/",
+        )
 
     def test_search_query_stripped_outside_search_pages_and_when_disabled(self) -> None:
         self.assertEqual(
@@ -729,13 +835,59 @@ class CanonicalUrlTest(unittest.TestCase):
             canonical_url("https://evilx.com/search?q=not_search"),
             "https://evilx.com/search",
         )
+        # Phase 2 non-search paths, lookalike hosts, and unverified query formats must strip everything.
         self.assertEqual(
-            canonical_url("https://www.dmm.co.jp/search/?searchstr=phase2&secret=1"),
-            "https://www.dmm.co.jp/search/",
+            canonical_url("https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123/?searchstr=not_search&secret=1"),
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123/",
         )
+        self.assertEqual(
+            canonical_url("https://evildmm.co.jp/search/?searchstr=not_search"),
+            "https://evildmm.co.jp/search/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dlsite.com/maniax/work/=/product_id/RJ123.html?keyword=not_search&secret=1"),
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ123.html",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dlsite.com/home/fsr/?keyword=unverified_query&secret=1"),
+            "https://www.dlsite.com/home/fsr/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.melonbooks.co.jp/detail/detail.php?product_id=999&name=not_search&secret=1"),
+            "https://www.melonbooks.co.jp/detail/detail.php",
+        )
+        self.assertEqual(
+            canonical_url("https://www.melonbooks.co.jp/search_list.php?search_list[search_word]=old_estimate&secret=1"),
+            "https://www.melonbooks.co.jp/search_list.php",
+        )
+        self.assertEqual(
+            canonical_url("https://evilmelonbooks.co.jp/search/search.php?name=not_search"),
+            "https://evilmelonbooks.co.jp/search/search.php",
+        )
+        # allow_search_query=False strips query params AND redacts path-embedded search terms.
         self.assertEqual(
             canonical_url("https://x.com/search?q=cat", allow_search_query=False),
             "https://x.com/search",
+        )
+        self.assertEqual(
+            canonical_url("https://book.dmm.co.jp/search/?searchstr=secret", allow_search_query=False),
+            "https://book.dmm.co.jp/search/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dmm.co.jp/search/=/searchstr=secret/sort=ranking/", allow_search_query=False),
+            "https://www.dmm.co.jp/search/=/searchstr={search_term}/sort=ranking/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr=secret/", allow_search_query=False),
+            "https://www.dmm.co.jp/dc/doujin/-/search/=/searchstr={search_term}/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/secret/order/trend/", allow_search_query=False),
+            "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/{search_term}/order/trend/",
+        )
+        self.assertEqual(
+            canonical_url("https://www.melonbooks.co.jp/search/search.php?mode=search&name=secret", allow_search_query=False),
+            "https://www.melonbooks.co.jp/search/search.php",
         )
 
     def test_handle_event_normalizes_search_term_and_keeps_search_url_param(self) -> None:
